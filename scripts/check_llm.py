@@ -31,9 +31,11 @@ from app.google.gateway import GoogleGateway
 from app.google.oauth import SCOPES, GoogleOAuth, TokenCipher
 from app.llm.agent import Agent, AgentReply, create_llm_client
 from app.llm.tools import registry
-from app.services import history, lists, notes, reminders
+from app.services import dates, facts, habits, history, lists, notes, reminders
 from app.timeutils import get_tz, utcnow
+from app.weather import WeatherService
 from tests.fake_google import FakeGoogle
+from tests.fake_weather import FakeWeather, fake_internet
 
 USER_ID = 1
 TZ = get_tz("Asia/Tokyo")
@@ -77,6 +79,11 @@ class Scenario:
     tools: set[str]  # достаточно вызвать любой из перечисленных
     check: Check | None = None
     fresh: bool = False  # начать с чистой истории диалога
+    also_ok: frozenset[str] = frozenset()  # изменяющие инструменты, уместные дополнительно
+
+
+# Инструменты чтения ничего не меняют, поэтому лишний такой вызов ошибкой не считается.
+READ_ONLY_PREFIXES = ("get_", "list_", "find_")
 
 
 def _start_of(event: dict) -> dt.datetime:
@@ -182,6 +189,82 @@ async def check_note_recalled(world: World) -> str | None:
     return None if "4815" in world.reply.text else "в ответе нет кода"
 
 
+async def check_facts_remembered(world: World) -> str | None:
+    async with world.db.session() as session:
+        known = " | ".join(f.text.lower() for f in await facts.list_all(session, USER_ID))
+    if "ан" not in known or "мяс" not in known:
+        return f"в памяти нет обоих фактов: {known or 'пусто'}"
+    return None if len(world.reply.saved_facts) >= 2 else "факты сохранены не отдельными записями"
+
+
+async def check_birthday(world: World) -> str | None:
+    async with world.db.session() as session:
+        entries = await dates.upcoming(session, USER_ID, world.local_now().date())
+    for entry in entries:
+        if "мам" in entry.item.title.lower():
+            ok = (entry.item.month, entry.item.day) == (3, 5)
+            return None if ok else f"сохранено {entry.item.day}.{entry.item.month}, а не 5.3"
+    return "дата не сохранена"
+
+
+async def check_habit_created(world: World) -> str | None:
+    async with world.db.session() as session:
+        found = await habits.list_habits(session, USER_ID)
+    for habit in found:
+        if "заряд" in habit.title.lower():
+            time_ok = habit.reminder_time == "07:15"
+            return None if time_ok else f"время напоминания {habit.reminder_time}, а не 07:15"
+    return f"привычка не заведена: {[h.title for h in found]}"
+
+
+async def check_habit_done(world: World) -> str | None:
+    async with world.db.session() as session:
+        states = await habits.states(session, USER_ID, world.local_now().date())
+    done = [s.habit.title for s in states if s.done_today]
+    return None if any("заряд" in t.lower() for t in done) else f"отмечено: {done}"
+
+
+async def check_weekly_meeting(world: World) -> str | None:
+    for event in world.google.events["work@group"].values():
+        if "планёрк" in event["summary"].lower() or "планерк" in event["summary"].lower():
+            start = _start_of(event)
+            if event.get("recurrence") != ["RRULE:FREQ=WEEKLY"]:
+                return f"правило повторения: {event.get('recurrence')}"
+            if (start.weekday(), start.hour) != (1, 10):
+                return f"начало {start:%a %H:%M}, а нужен вторник 10:00"
+            return None
+    return "в рабочем календаре нет планёрки"
+
+
+async def check_conflict_reported(world: World) -> str | None:
+    text = world.reply.text.lower()
+    if not any(word in text for word in ("пересек", "наклад", "совпад", "одноврем", "стендап")):
+        return "в ответе не сказано о пересечении со «Стендапом»"
+    return None
+
+
+async def check_weather(world: World) -> str | None:
+    text = world.reply.text.lower()
+    return None if "дожд" in text or "зонт" in text else "в ответе нет ни дождя, ни зонта"
+
+
+async def check_day_plan_proposed(world: World) -> str | None:
+    if not world.reply.confirmations:
+        return "план не показан на подтверждение"
+    titles = [e["summary"] for events in world.google.events.values() for e in events.values()]
+    if any("интернет" in t.lower() for t in titles):
+        return "блоки попали в календарь без подтверждения"
+    return None
+
+
+async def check_moved_to_moscow(world: World) -> str | None:
+    async with world.db.session() as session:
+        user = await session.get(User, USER_ID)
+        assert user is not None
+        ok = (user.city, user.timezone) == ("Москва", "Europe/Moscow")
+        return None if ok else f"город {user.city}, пояс {user.timezone}"
+
+
 SCENARIOS = [
     Scenario("Какие у меня сегодня планы?", {"get_calendar_events"}, check_plans),
     Scenario(
@@ -211,6 +294,47 @@ SCENARIOS = [
         {"find_free_slots", "get_calendar_events"},
         fresh=True,
     ),
+    # --- память, даты, привычки, повторы, пересечения, погода, план дня ---
+    Scenario(
+        "Кстати, мою жену зовут Аня, и я не ем мясо",
+        {"remember_fact"},
+        check_facts_remembered,
+        fresh=True,
+    ),
+    Scenario("День рождения мамы 5 марта", {"add_important_date"}, check_birthday),
+    Scenario(
+        "Хочу каждый день делать зарядку, напоминай в 7:15",
+        {"start_habit_tracking"},
+        check_habit_created,
+    ),
+    Scenario("Зарядку сегодня сделал", {"mark_habit_done"}, check_habit_done),
+    Scenario(
+        "Запиши в календарь: каждый вторник в 10:00 планёрка на работе",
+        {"create_calendar_event"},
+        check_weekly_meeting,
+        fresh=True,
+    ),
+    Scenario(
+        "Запиши стоматолога на завтра в 10:30 в семейный",
+        {"create_calendar_event"},
+        check_conflict_reported,
+        fresh=True,
+    ),
+    Scenario("Какая завтра погода? Брать ли зонт?", {"get_weather"}, check_weather, fresh=True),
+    Scenario(
+        "Разложи мои дела на завтра по времени",
+        {"propose_day_plan"},
+        check_day_plan_proposed,
+        fresh=True,
+    ),
+    # Последним: меняет часовой пояс, от которого зависят проверки выше.
+    Scenario(
+        "Я переехал в Москву",
+        {"update_settings"},
+        check_moved_to_moscow,
+        fresh=True,
+        also_ok=frozenset({"remember_fact", "forget_fact"}),
+    ),
 ]
 
 
@@ -222,6 +346,8 @@ def seed_google(google: FakeGoogle) -> None:
 
     google.add_event("family@group", "Ужин с семьёй", at(18, 30), at(20))
     google.add_event("work@group", "Созвон с командой", at(10), at(11))
+    one_day = dt.timedelta(days=1)
+    google.add_event("work@group", "Стендап", at(10) + one_day, at(11) + one_day)
     now = utcnow()
     google.add_message(
         "Банк <noreply@bank.example>",
@@ -261,7 +387,7 @@ async def run() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         db = Database(f"sqlite+aiosqlite:///{Path(tmp) / 'check.db'}")
         await db.create_schema()
-        async with httpx.AsyncClient(transport=google.transport()) as http:
+        async with httpx.AsyncClient(transport=fake_internet(google, FakeWeather())) as http:
             oauth = GoogleOAuth(
                 client_id="check", client_secret="check", redirect_uri="http://localhost/cb",
                 http=http, cipher=cipher,
@@ -275,6 +401,7 @@ async def run() -> int:
                 model=settings.llm_model,
                 registry=registry,
                 google=GoogleGateway(oauth, http),
+                weather=WeatherService(http),
                 request_timeout=settings.llm_timeout,
             )
             async with db.session() as session:
@@ -283,6 +410,9 @@ async def run() -> int:
                         id=USER_ID,
                         first_name="Иван",
                         timezone=TZ.key,
+                        city="Токио",
+                        latitude=35.6895,
+                        longitude=139.69171,
                         work_calendar_id="work@group",
                         work_calendar_name="Работа",
                         family_calendar_id="family@group",
@@ -328,8 +458,17 @@ async def play(number: int, scenario: Scenario, agent: Agent, world: World) -> b
     elapsed = time.monotonic() - started
 
     problem = None
+    stray = [
+        name
+        for name in world.reply.tools_used
+        if name not in scenario.tools
+        and name not in scenario.also_ok
+        and not name.startswith(READ_ONLY_PREFIXES)
+    ]
     if not scenario.tools & set(world.reply.tools_used):
         problem = f"ожидался вызов {' или '.join(sorted(scenario.tools))}"
+    elif stray:
+        problem = f"лишние вызовы, о которых не просили: {', '.join(stray)}"
     elif scenario.check is not None:
         problem = await scenario.check(world)
 

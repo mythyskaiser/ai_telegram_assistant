@@ -65,7 +65,7 @@ def _stem(word: str) -> str:
     return word
 
 
-def _matches(query: str, title: str) -> bool:
+def matches_title(query: str, title: str) -> bool:
     title_words = title.split()
     return all(any(tw.startswith(_stem(qw)) for tw in title_words) for qw in query.split())
 
@@ -149,7 +149,7 @@ async def resolve(
         if not query:
             continue
         exact = [i for i in items if normalize(i.title) == query]
-        candidates = exact or [i for i in items if _matches(query, normalize(i.title))]
+        candidates = exact or [i for i in items if matches_title(query, normalize(i.title))]
         if len(candidates) == 1:
             take(candidates[0])
         elif candidates:

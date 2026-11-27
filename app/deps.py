@@ -14,6 +14,7 @@ from app.db.base import Database
 from app.google.gateway import GoogleGateway
 from app.llm.agent import Agent
 from app.stt.transcriber import Transcriber
+from app.weather import WeatherService
 
 
 @dataclass
@@ -23,6 +24,7 @@ class Deps:
     bot: Bot
     http: httpx.AsyncClient
     google: GoogleGateway
+    weather: WeatherService
     agent: Agent
     stt: Transcriber | None = None
     bot_username: str | None = None

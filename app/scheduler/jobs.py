@@ -1,4 +1,4 @@
-"""Фоновые задачи: будильники, напоминания о событиях, утренняя сводка, уборка."""
+"""Фоновые задачи: будильники, напоминания, утреннее и вечернее сообщения, почта, уборка."""
 
 from __future__ import annotations
 
@@ -12,24 +12,27 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot import formatting as fmt
 from app.bot import views
-from app.bot.keyboards import fired_alarm_keyboard
+from app.bot.handlers.life import send_evening_messages
+from app.bot.keyboards import fired_alarm_keyboard, habit_reminder_keyboard
 from app.bot.sending import send_html
-from app.db.models import GoogleAccount, OAuthState, Reminder, User
+from app.db.models import GoogleAccount, Habit, OAuthState, Reminder, User
 from app.deps import Deps
 from app.errors import AssistantError
 from app.google.oauth import STATE_TTL
-from app.services import actions, history, lists, reminders
-from app.services.users import now_for, tz_of
-from app.timeutils import UTC, fmt_time, parse_hhmm, utcnow
+from app.services import actions, habits, history, lists, reminders
+from app.services.users import in_quiet_hours, now_for, tz_of
+from app.timeutils import UTC, fmt_datetime_relative, fmt_time, parse_hhmm, utcnow
 
 log = logging.getLogger(__name__)
 
 SCAN_INTERVAL = dt.timedelta(minutes=5)
-# Сводка уходит только в течение часа после назначенного времени: если бот был выключен
-# всё утро, вечером «доброе утро» уже не нужно.
-DIGEST_WINDOW = dt.timedelta(hours=1)
+# Сообщение по расписанию уходит только в течение часа после назначенного времени: если бот
+# был выключен всё утро, вечером «доброе утро» уже не нужно.
+SEND_WINDOW = dt.timedelta(hours=1)
 # Напоминание, которое не удаётся доставить дольше этого срока, снимается.
 DELIVERY_DEADLINE = dt.timedelta(hours=6)
+# Сколько важных писем показывать в одном уведомлении.
+MAIL_ALERT_LIMIT = 3
 
 
 def build_scheduler(deps: Deps) -> AsyncIOScheduler:
@@ -41,9 +44,25 @@ def build_scheduler(deps: Deps) -> AsyncIOScheduler:
     scheduler.add_job(
         scan_calendar_events, "cron", minute="*/5", second=5, args=[deps], id="calendar_scan"
     )
-    scheduler.add_job(send_digests, "cron", second=20, args=[deps], id="digests")
+    scheduler.add_job(send_morning, "cron", second=20, args=[deps], id="morning")
+    scheduler.add_job(send_evening, "cron", second=30, args=[deps], id="evening")
+    scheduler.add_job(remind_habits, "cron", second=40, args=[deps], id="habits")
+    scheduler.add_job(
+        check_important_mail, "cron", minute="*/15", second=50, args=[deps], id="mail_alerts"
+    )
     scheduler.add_job(cleanup, "cron", minute=47, args=[deps], id="cleanup")
     return scheduler
+
+
+def _is_due(now: dt.datetime, time_text: str, last_sent: dt.date | None) -> bool:
+    """Пора ли отправлять ежедневное сообщение: время наступило, а сегодня ещё не отправляли."""
+    if last_sent == now.date():
+        return False
+    try:
+        due = dt.datetime.combine(now.date(), parse_hhmm(time_text), now.tzinfo)
+    except ValueError:
+        return False
+    return due <= now < due + SEND_WINDOW
 
 
 # --- будильники и напоминания ---
@@ -172,36 +191,156 @@ async def _scan_user(deps: Deps, session: AsyncSession, user: User) -> int:
     return created
 
 
-# --- утренняя сводка ---
+# --- утро и вечер ---
 
 
-async def send_digests(deps: Deps) -> int:
+async def send_morning(deps: Deps) -> int:
+    """Утреннее сообщение. Если оно выключено, уходят только напоминания о датах и сроках дел."""
     sent = 0
     async with deps.db.session() as session:
-        users = (await session.scalars(select(User).where(User.digest_enabled.is_(True)))).all()
-        for user in users:
-            now = now_for(user)
-            today = now.date()
-            if user.digest_last_sent == today:
+        for user in (await session.scalars(select(User))).all():
+            if not _is_due(now_for(user), user.digest_time, user.digest_last_sent):
                 continue
-            try:
-                due = dt.datetime.combine(today, parse_hhmm(user.digest_time), now.tzinfo)
-            except ValueError:
-                continue
-            if not due <= now < due + DIGEST_WINDOW:
-                continue
-            # Отметка ставится до отправки: лучше пропустить сводку, чем прислать её дважды.
-            user.digest_last_sent = today
+            # Отметка ставится до отправки: лучше пропустить сообщение, чем прислать его дважды.
+            user.digest_last_sent = now_for(user).date()
             await session.commit()
             try:
-                await send_html(deps.bot, user.id, await views.digest(deps, session, user))
-                sent += 1
+                if user.digest_enabled:
+                    text: str | None = await views.morning(deps, session, user)
+                else:
+                    text = await views.morning_reminders(session, user)
+                if text:
+                    await send_html(deps.bot, user.id, text)
+                    sent += 1
             except TelegramForbiddenError:
                 user.digest_enabled = False
             except Exception:
-                log.exception("не удалось отправить сводку пользователю %s", user.id)
+                log.exception("не удалось отправить утреннее сообщение пользователю %s", user.id)
             await session.commit()
     return sent
+
+
+async def send_evening(deps: Deps) -> int:
+    """Вечером: итоги дня и следом планы на завтра."""
+    sent = 0
+    async with deps.db.session() as session:
+        stmt = select(User).where(User.evening_enabled.is_(True))
+        for user in (await session.scalars(stmt)).all():
+            if not _is_due(now_for(user), user.evening_time, user.evening_last_sent):
+                continue
+            user.evening_last_sent = now_for(user).date()
+            await session.commit()
+            try:
+                await send_evening_messages(deps, session, user)
+                sent += 1
+            except TelegramForbiddenError:
+                user.evening_enabled = False
+            except Exception:
+                log.exception("не удалось отправить вечерние итоги пользователю %s", user.id)
+            await session.commit()
+    return sent
+
+
+# --- привычки ---
+
+
+async def remind_habits(deps: Deps) -> int:
+    """Напоминает о привычках, у которых задано время и которые сегодня ещё не отмечены."""
+    sent = 0
+    async with deps.db.session() as session:
+        stmt = select(Habit).where(Habit.reminder_time.is_not(None))
+        for habit in (await session.scalars(stmt)).all():
+            user = await session.get(User, habit.user_id)
+            if user is None or not _is_due(
+                now_for(user), habit.reminder_time or "", habit.last_reminded
+            ):
+                continue
+            today = now_for(user).date()
+            habit.last_reminded = today
+            await session.commit()
+            states = await habits.states(session, user.id, today)
+            state = next((s for s in states if s.habit.id == habit.id), None)
+            if state is None or state.done_today:
+                continue
+            streak = f" Серия: 🔥 {state.streak}." if state.streak else ""
+            try:
+                await send_html(
+                    deps.bot,
+                    user.id,
+                    f"🔥 <b>{fmt.esc(habit.title)}</b>\nПора!{streak}",
+                    habit_reminder_keyboard(habit.id),
+                )
+                sent += 1
+            except TelegramForbiddenError:
+                habit.reminder_time = None
+                await session.commit()
+            except TelegramAPIError as exc:
+                log.warning("не удалось напомнить о привычке %s: %s", habit.id, exc)
+    return sent
+
+
+# --- важные письма ---
+
+
+async def check_important_mail(deps: Deps) -> int:
+    """Сообщает о новых письмах, которые Gmail пометил важными. Возвращает число уведомлений.
+
+    В тихие часы проверка не делается: письма, пришедшие ночью, попадут в первое уведомление
+    после их окончания.
+    """
+    if not deps.google.configured:
+        return 0
+    sent = 0
+    async with deps.db.session() as session:
+        stmt = (
+            select(User)
+            .join(GoogleAccount, GoogleAccount.user_id == User.id)
+            .where(User.mail_alerts_enabled.is_(True))
+        )
+        for user in (await session.scalars(stmt)).all():
+            if in_quiet_hours(user):
+                continue
+            try:
+                sent += await _alert_user_about_mail(deps, session, user)
+                await session.commit()
+            except AssistantError as exc:
+                await session.rollback()
+                log.info("почта пользователя %s недоступна: %s", user.id, exc)
+            except TelegramForbiddenError:
+                user.mail_alerts_enabled = False
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                log.exception("ошибка при проверке почты пользователя %s", user.id)
+    return sent
+
+
+async def _alert_user_about_mail(deps: Deps, session: AsyncSession, user: User) -> int:
+    now = utcnow()
+    if user.mail_alert_cursor is None:
+        # Первая проверка: о письмах, пришедших до включения уведомлений, не сообщаем.
+        user.mail_alert_cursor = now
+        return 0
+    gmail = await deps.google.gmail(session, user)
+    emails = await gmail.unread(limit=10, query="is:important")
+    fresh = [e for e in emails if e.date > user.mail_alert_cursor]
+    if not fresh:
+        return 0
+    user.mail_alert_cursor = max(e.date for e in fresh)
+    local_now = now_for(user)
+    blocks = ["📬 <b>Важное письмо</b>" if len(fresh) == 1 else "📬 <b>Важные письма</b>"]
+    for email in fresh[:MAIL_ALERT_LIMIT]:
+        block = (
+            f"<b>{fmt.esc(email.sender)}</b>\n{fmt.esc(email.subject)}\n"
+            f"<i>{fmt_datetime_relative(email.date, local_now)}</i>"
+        )
+        if email.snippet:
+            block += f" · {fmt.esc(email.snippet)}"
+        blocks.append(block)
+    if len(fresh) > MAIL_ALERT_LIMIT:
+        blocks.append(f"…и ещё {len(fresh) - MAIL_ALERT_LIMIT} — /mail")
+    await send_html(deps.bot, user.id, "\n\n".join(blocks))
+    return 1
 
 
 # --- уборка ---

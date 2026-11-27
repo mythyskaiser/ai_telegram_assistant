@@ -128,6 +128,8 @@ class FakeGoogle:
         if path == "/labels/INBOX":
             return httpx.Response(200, json={"id": "INBOX", "messagesUnread": len(unread)})
         if path == "/messages":
+            if "is:important" in params.get("q", ""):
+                unread = [m for m in unread if "IMPORTANT" in m["labelIds"]]
             limit = int(params.get("maxResults", 100))
             return httpx.Response(200, json={"messages": [{"id": m["id"]} for m in unread[:limit]]})
         message = self.messages.get(path.removeprefix("/messages/"))

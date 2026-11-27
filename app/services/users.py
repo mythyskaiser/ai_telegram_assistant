@@ -47,18 +47,8 @@ def set_timezone(user: User, name: str) -> ZoneInfo:
 
 
 def set_digest(user: User, value: str) -> None:
-    """`value` — время «ЧЧ:ММ» или «off»."""
-    if value.strip().lower() in {"off", "выкл", "нет"}:
-        user.digest_enabled = False
-        return
-    user.digest_time = parse_hhmm(value).strftime("%H:%M")
-    user.digest_enabled = True
-    # Если время сегодняшней сводки уже прошло, она придёт завтра, а не сразу после настройки.
-    now = now_for(user)
-    if now.strftime("%H:%M") >= user.digest_time:
-        user.digest_last_sent = now.date()
-    else:
-        user.digest_last_sent = None
+    """Время утреннего сообщения «ЧЧ:ММ» или «off»."""
+    _set_daily_time(user, value, "digest")
 
 
 def set_reminder_lead(user: User, minutes: int) -> None:
@@ -70,3 +60,49 @@ def set_reminder_lead(user: User, minutes: int) -> None:
     else:
         user.event_reminders_enabled = True
         user.reminder_lead_minutes = minutes
+
+
+def _set_daily_time(user: User, value: str, prefix: str) -> None:
+    """Общая логика для утреннего и вечернего сообщений: время «ЧЧ:ММ» или «off»."""
+    if value.strip().lower() in {"off", "выкл", "нет"}:
+        setattr(user, f"{prefix}_enabled", False)
+        return
+    time_text = parse_hhmm(value).strftime("%H:%M")
+    setattr(user, f"{prefix}_time", time_text)
+    setattr(user, f"{prefix}_enabled", True)
+    # Если сегодняшнее время уже прошло, сообщение придёт завтра, а не сразу после настройки.
+    now = now_for(user)
+    passed = now.strftime("%H:%M") >= time_text
+    setattr(user, f"{prefix}_last_sent", now.date() if passed else None)
+
+
+def set_evening(user: User, value: str) -> None:
+    """Время вечерних итогов «ЧЧ:ММ» или «off»."""
+    _set_daily_time(user, value, "evening")
+
+
+def set_quiet_hours(user: User, value: str) -> None:
+    """Тихие часы в виде «23:00-07:00»; «off» их отключает."""
+    if value.strip().lower() in {"off", "выкл", "нет"}:
+        user.quiet_start = user.quiet_end = "00:00"
+        return
+    parts = value.replace("–", "-").replace("—", "-").split("-")
+    if len(parts) != 2:
+        raise ValueError("тихие часы задаются как «ЧЧ:ММ-ЧЧ:ММ», например 23:00-07:00")
+    user.quiet_start = parse_hhmm(parts[0]).strftime("%H:%M")
+    user.quiet_end = parse_hhmm(parts[1]).strftime("%H:%M")
+
+
+def in_quiet_hours(user: User, now: dt.datetime | None = None) -> bool:
+    """Идут ли сейчас тихие часы пользователя. Интервал может переходить через полночь."""
+    current = (now or now_for(user)).strftime("%H:%M")
+    start, end = user.quiet_start, user.quiet_end
+    if start == end:
+        return False
+    if start < end:
+        return start <= current < end
+    return current >= start or current < end
+
+
+def set_place(user: User, *, city: str, latitude: float, longitude: float) -> None:
+    user.city, user.latitude, user.longitude = city[:128], latitude, longitude

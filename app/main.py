@@ -26,6 +26,7 @@ from app.llm.agent import Agent, create_llm_client
 from app.llm.tools import registry
 from app.scheduler.jobs import build_scheduler
 from app.stt.transcriber import Transcriber, build_transcriber
+from app.weather import WeatherService
 from app.web.oauth_server import start_web_server
 
 log = logging.getLogger("app")
@@ -44,6 +45,7 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         cipher=TokenCipher(settings.token_encryption_key.get_secret_value()),
     )
     google = GoogleGateway(oauth, http)
+    weather = WeatherService(http)
     agent = Agent(
         create_llm_client(
             base_url=settings.llm_base_url,
@@ -53,6 +55,7 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         model=settings.llm_model,
         registry=registry,
         google=google,
+        weather=weather,
         max_tool_rounds=settings.llm_max_tool_rounds,
         request_timeout=settings.llm_timeout,
         history_max_messages=settings.history_max_messages,
@@ -64,6 +67,7 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         bot=bot,
         http=http,
         google=google,
+        weather=weather,
         agent=agent,
         stt=build_transcriber(settings),
     )

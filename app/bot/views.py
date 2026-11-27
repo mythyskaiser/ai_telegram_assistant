@@ -1,6 +1,6 @@
 """Готовые экраны бота: собирают данные и возвращают текст сообщения.
 
-Ими пользуются и команды (/today, /mail …), и планировщик (утренняя сводка). LLM здесь не
+Ими пользуются и команды (/today, /mail …), и планировщик (утро, вечер). LLM здесь не
 участвует, поэтому экраны открываются быстро и работают, даже если модель недоступна.
 """
 
@@ -13,12 +13,21 @@ from aiogram.types import InlineKeyboardMarkup
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot import formatting as fmt
-from app.bot.keyboards import alarms_keyboard, list_keyboard, settings_keyboard
-from app.db.models import User
+from app.bot.keyboards import (
+    alarms_keyboard,
+    dates_keyboard,
+    evening_keyboard,
+    facts_keyboard,
+    habits_keyboard,
+    list_keyboard,
+    settings_keyboard,
+    tomorrow_keyboard,
+)
+from app.db.models import TodoItem, User
 from app.deps import Deps
 from app.errors import AssistantError
 from app.google.calendar import CALENDAR_EMOJI
-from app.services import lists, notes, reminders
+from app.services import dates, facts, habits, lists, notes, reminders
 from app.services.lists import ListKind
 from app.services.users import now_for, tz_of
 from app.timeutils import day_bounds, fmt_date, fmt_time, tz_offset
@@ -28,8 +37,16 @@ log = logging.getLogger(__name__)
 MAIL_LIMIT = 5
 DIGEST_MAIL_LIMIT = 3
 OVERVIEW_TODO_LIMIT = 7
+# Open-Meteo даёт прогноз на неделю вперёд.
+WEATHER_HORIZON_DAYS = 6
 
 CALENDAR_LEGEND = f"{CALENDAR_EMOJI['work']} рабочий · {CALENDAR_EMOJI['family']} семейный"
+NO_CITY_HINT = "🌤 Напиши, в каком ты городе, — буду присылать погоду."
+
+Screen = tuple[str, InlineKeyboardMarkup | None]
+
+
+# --- составные части ---
 
 
 async def _events_block(
@@ -53,14 +70,75 @@ async def _events_block(
     return fmt.format_events_by_day(events, first_day, days, now.date())
 
 
+async def weather_block(deps: Deps, user: User, day: dt.date) -> str | None:
+    """Строка прогноза на день. None, если город не задан, день далеко или сервис молчит."""
+    if user.latitude is None or user.longitude is None:
+        return None
+    offset = (day - now_for(user).date()).days
+    if not 0 <= offset <= WEATHER_HORIZON_DAYS:
+        return None
+    try:
+        forecast = await deps.weather.forecast(
+            user.latitude, user.longitude, user.timezone, days=offset + 1
+        )
+    except AssistantError as exc:
+        # Погода — дополнение: из-за неё не должно пропасть всё сообщение.
+        log.info("погода для пользователя %s недоступна: %s", user.id, exc)
+        return None
+    for entry in forecast:
+        if entry.day == day:
+            return fmt.weather_line(user.city, entry)
+    return None
+
+
+def _todo_line(item: TodoItem, day: dt.date) -> str:
+    line = f"▫️ {fmt.esc(fmt.item_label(item))}"
+    if item.due_date is not None:
+        if item.due_date < day:
+            line += " ⚠️ просрочено"
+        elif item.due_date == day:
+            line += " ‼️ срок"
+    return line
+
+
+def _todos_block(todos: list[TodoItem], day: dt.date) -> str | None:
+    """Дела: сначала со сроком до этого дня включительно, потом остальные."""
+    if not todos:
+        return None
+    urgent = [t for t in todos if t.due_date is not None and t.due_date <= day]
+    rest = [t for t in todos if t not in urgent]
+    ordered = sorted(urgent, key=lambda t: t.due_date or day) + rest
+    lines = [_todo_line(item, day) for item in ordered[:OVERVIEW_TODO_LIMIT]]
+    if len(ordered) > OVERVIEW_TODO_LIMIT:
+        lines.append(f"…и ещё {len(ordered) - OVERVIEW_TODO_LIMIT} — /todo")
+    return f"✅ <b>Дела ({len(todos)})</b>\n" + "\n".join(lines)
+
+
+async def _open_todos(session: AsyncSession, user: User) -> list[TodoItem]:
+    return await lists.get_items(session, user.id, "todo")  # type: ignore[return-value]
+
+
+# --- день, неделя, почта ---
+
+
 async def day_overview(
     deps: Deps, session: AsyncSession, user: User, day: dt.date, *, heading: str
 ) -> str:
-    """Обзор дня: события обоих календарей, будильники, дела и покупки."""
+    """Обзор дня: погода, события обоих календарей, важные даты, будильники, дела, привычки."""
     tz = tz_of(user)
-    now = now_for(user)
+    today = now_for(user).date()
     parts = [f"<b>{fmt.esc(heading)} — {fmt.esc(fmt_date(day))}</b>"]
+
+    weather = await weather_block(deps, user, day)
+    if weather:
+        parts.append(weather)
     parts.append(await _events_block(deps, session, user, day, 1))
+
+    on_this_day = [
+        entry for entry in await dates.upcoming(session, user.id, today) if entry.when == day
+    ]
+    if on_this_day:
+        parts.append("\n".join(fmt.date_line(entry) for entry in on_this_day))
 
     alarms = [
         a
@@ -71,17 +149,15 @@ async def day_overview(
         lines = [f"• {fmt_time(a.fire_at.astimezone(tz))} — {fmt.esc(a.text)}" for a in alarms]
         parts.append("⏰ <b>Будильники</b>\n" + "\n".join(lines))
 
-    todos = await lists.get_items(session, user.id, "todo")
+    todos = _todos_block(await _open_todos(session, user), day)
     if todos:
-        lines = []
-        for item in todos[:OVERVIEW_TODO_LIMIT]:
-            line = f"▫️ {fmt.esc(fmt.item_label(item))}"
-            if item.due_date is not None and item.due_date < now.date():  # type: ignore[union-attr]
-                line += " ⚠️"
-            lines.append(line)
-        if len(todos) > OVERVIEW_TODO_LIMIT:
-            lines.append(f"…и ещё {len(todos) - OVERVIEW_TODO_LIMIT} — /todo")
-        parts.append(f"✅ <b>Дела ({len(todos)})</b>\n" + "\n".join(lines))
+        parts.append(todos)
+
+    if day == today:
+        states = await habits.states(session, user.id, today)
+        if states:
+            done = sum(1 for s in states if s.done_today)
+            parts.append(f"🔥 Привычки: {done} из {len(states)} — /habits")
 
     shopping = await lists.get_items(session, user.id, "shopping")
     if shopping:
@@ -93,8 +169,12 @@ async def week_overview(deps: Deps, session: AsyncSession, user: User) -> str:
     today = now_for(user).date()
     last = today + dt.timedelta(days=6)
     header = f"<b>🗓 Неделя: {today.strftime('%d.%m')}–{last.strftime('%d.%m')}</b>"
-    body = await _events_block(deps, session, user, today, 7)
-    return f"{header}\n\n{body}\n\n<i>{CALENDAR_LEGEND}</i>"
+    parts = [header, await _events_block(deps, session, user, today, 7)]
+    soon = await dates.upcoming(session, user.id, today, within_days=6)
+    if soon:
+        parts.append("\n".join(fmt.date_line(entry) for entry in soon))
+    parts.append(f"<i>{CALENDAR_LEGEND}</i>")
+    return "\n\n".join(parts)
 
 
 async def mail_overview(
@@ -110,28 +190,120 @@ async def mail_overview(
     return fmt.format_emails(emails, max(total, len(emails)), now_for(user))
 
 
-async def digest(deps: Deps, session: AsyncSession, user: User) -> str:
-    """Утренняя сводка: день целиком и почта."""
+# --- утро ---
+
+
+async def _dates_ahead(session: AsyncSession, user: User, today: dt.date) -> str | None:
+    """Напоминания о датах, до которых неделя, три дня или день. Сегодняшние — в обзоре дня."""
+    ahead = [e for e in await dates.to_remind(session, user.id, today) if e.days_left > 0]
+    if not ahead:
+        return None
+    return "<b>Скоро</b>\n" + "\n".join(fmt.date_line(entry) for entry in ahead)
+
+
+async def morning(deps: Deps, session: AsyncSession, user: User) -> str:
+    """Утреннее сообщение: погода, план дня, близкие даты и почта."""
     name = f", {user.first_name}" if user.first_name else ""
     today = now_for(user).date()
     parts = [
         f"🌅 Доброе утро{fmt.esc(name)}!",
         await day_overview(deps, session, user, today, heading="Сегодня"),
     ]
+    if user.latitude is None:
+        parts.append(NO_CITY_HINT)
+    ahead = await _dates_ahead(session, user, today)
+    if ahead:
+        parts.append(ahead)
     if deps.google.configured and await deps.google.account(session, user.id):
         parts.append(await mail_overview(deps, session, user, DIGEST_MAIL_LIMIT))
     return "\n\n".join(parts)
 
 
-async def list_view(
-    session: AsyncSession, user: User, kind: ListKind
-) -> tuple[str, InlineKeyboardMarkup | None]:
+async def morning_reminders(session: AsyncSession, user: User) -> str | None:
+    """То, о чём нельзя промолчать, даже если утреннее сообщение выключено: даты и сроки дел.
+
+    Возвращает None, когда напоминать не о чем.
+    """
+    today = now_for(user).date()
+    parts = []
+    remind = await dates.to_remind(session, user.id, today)
+    if remind:
+        parts.append("\n".join(fmt.date_line(entry) for entry in remind))
+    due = [t for t in await _open_todos(session, user) if t.due_date and t.due_date <= today]
+    if due:
+        parts.append("✅ <b>Сроки дел</b>\n" + "\n".join(_todo_line(t, today) for t in due))
+    return "\n\n".join(["🔔 <b>Напоминание</b>", *parts]) if parts else None
+
+
+# --- вечер ---
+
+
+async def evening_summary(session: AsyncSession, user: User) -> Screen:
+    """Итоги дня: что сделано, что осталось, как с привычками."""
+    tz = tz_of(user)
+    today = now_for(user).date()
+    parts = [f"🌙 <b>Итоги дня — {fmt.esc(fmt_date(today))}</b>"]
+
+    todos = await lists.get_items(session, user.id, "todo", include_done=True)
+    done_today = [
+        t for t in todos if t.is_done and t.done_at and t.done_at.astimezone(tz).date() == today
+    ]
+    open_todos: list[TodoItem] = [t for t in todos if not t.is_done]  # type: ignore[misc]
+    if done_today:
+        lines = [f"• {fmt.esc(t.title)}" for t in done_today[:OVERVIEW_TODO_LIMIT]]
+        parts.append(f"✅ <b>Сделано сегодня ({len(done_today)})</b>\n" + "\n".join(lines))
+    remaining = _todos_block(open_todos, today)
+    if remaining:
+        parts.append(remaining.replace("✅ <b>Дела", "▫️ <b>Осталось", 1))
+
+    states = await habits.states(session, user.id, today)
+    if states:
+        done = sum(1 for s in states if s.done_today)
+        lines = [fmt.esc(fmt.habit_label(s)) for s in states]
+        parts.append(f"🔥 <b>Привычки: {done} из {len(states)}</b>\n" + "\n".join(lines))
+
+    if len(parts) == 1:
+        parts.append("Сегодня без дел и привычек. Хорошего вечера!")
+    overdue = any(t.due_date is not None and t.due_date <= today for t in open_todos)
+    keyboard = evening_keyboard(habits_left=any(not s.done_today for s in states), can_move=overdue)
+    return "\n\n".join(parts), keyboard
+
+
+async def tomorrow_plan(deps: Deps, session: AsyncSession, user: User) -> Screen:
+    """Планы на завтра и кнопка, которая раскладывает дела по свободным окнам."""
+    tomorrow = now_for(user).date() + dt.timedelta(days=1)
+    text = await day_overview(deps, session, user, tomorrow, heading="📋 Планы на завтра")
+    can_plan = (
+        bool(await _open_todos(session, user))
+        and deps.google.configured
+        and await deps.google.account(session, user.id) is not None
+        and len(user.calendars) == 2
+    )
+    return text, (tomorrow_keyboard() if can_plan else None)
+
+
+async def move_overdue_to_tomorrow(session: AsyncSession, user: User) -> int:
+    """Переносит на завтра срок у дел, которые нужно было сделать сегодня или раньше."""
+    today = now_for(user).date()
+    moved = 0
+    for todo in await _open_todos(session, user):
+        if todo.due_date is not None and todo.due_date <= today:
+            todo.due_date = today + dt.timedelta(days=1)
+            moved += 1
+    await session.flush()
+    return moved
+
+
+# --- списки и справочные экраны ---
+
+
+async def list_view(session: AsyncSession, user: User, kind: ListKind) -> Screen:
     items = await lists.get_items(session, user.id, kind, include_done=True)
     text = fmt.format_list(kind, items, now_for(user).date())
     return text, (list_keyboard(kind, items) if items else None)
 
 
-async def alarms_view(session: AsyncSession, user: User) -> tuple[str, InlineKeyboardMarkup | None]:
+async def alarms_view(session: AsyncSession, user: User) -> Screen:
     alarms = await reminders.list_alarms(session, user.id)
     tz, now = tz_of(user), now_for(user)
     return fmt.format_alarms(alarms, tz, now), alarms_keyboard(alarms, tz, now)
@@ -141,14 +313,33 @@ async def notes_view(session: AsyncSession, user: User) -> str:
     return fmt.format_notes(await notes.find(session, user.id, limit=30), tz_of(user))
 
 
+async def habits_view(session: AsyncSession, user: User) -> Screen:
+    states = await habits.states(session, user.id, now_for(user).date())
+    return fmt.format_habits(states), habits_keyboard(states)
+
+
+async def dates_view(session: AsyncSession, user: User) -> Screen:
+    entries = await dates.upcoming(session, user.id, now_for(user).date())
+    return fmt.format_dates(entries), dates_keyboard(entries)
+
+
+async def facts_view(session: AsyncSession, user: User) -> Screen:
+    known = await facts.list_all(session, user.id)
+    return fmt.format_facts(known), facts_keyboard(known)
+
+
 async def settings_view(
     deps: Deps, session: AsyncSession, user: User
 ) -> tuple[str, InlineKeyboardMarkup]:
     tz, now = tz_of(user), now_for(user)
     account = await deps.google.account(session, user.id)
-    digest_line = f"в {user.digest_time}" if user.digest_enabled else "выключена"
+    morning_line = f"в {user.digest_time}" if user.digest_enabled else "выключено"
+    evening_line = f"в {user.evening_time}" if user.evening_enabled else "выключены"
     lead_line = (
         f"за {user.reminder_lead_minutes} мин" if user.event_reminders_enabled else "выключены"
+    )
+    quiet_line = (
+        "нет" if user.quiet_start == user.quiet_end else f"{user.quiet_start}–{user.quiet_end}"
     )
     if not deps.google.configured:
         google_line = "не настроен на сервере бота"
@@ -165,10 +356,15 @@ async def settings_view(
             google_line += "\n   календари не выбраны — нажми «Календари»"
     text = (
         "⚙️ <b>Настройки</b>\n\n"
+        f"📍 Город: {fmt.esc(user.city or 'не задан')}\n"
         f"🌍 Часовой пояс: {fmt.esc(user.timezone)} ({tz_offset(tz, now)}), "
         f"сейчас {fmt_time(now)}\n"
-        f"🌅 Утренняя сводка: {digest_line}\n"
+        f"🌅 Утреннее сообщение: {morning_line}\n"
+        f"🌙 Вечерние итоги: {evening_line}\n"
         f"🔔 Напоминания о событиях: {lead_line}\n"
+        f"📬 Уведомления о важных письмах: "
+        f"{'включены' if user.mail_alerts_enabled else 'выключены'}\n"
+        f"🤫 Тихие часы: {quiet_line}\n"
         f"🔗 Google: {google_line}"
     )
     return text, settings_keyboard(user, google_connected=account is not None)

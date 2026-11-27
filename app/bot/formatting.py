@@ -8,12 +8,21 @@ import re
 from collections.abc import Sequence
 from zoneinfo import ZoneInfo
 
-from app.db.models import Note, Reminder, ShoppingItem
+from app.db.models import Note, Reminder, ShoppingItem, UserFact
 from app.google.calendar import CALENDAR_EMOJI, CalendarEvent
 from app.google.gmail import EmailMeta
+from app.services.dates import Upcoming
+from app.services.habits import HabitState
 from app.services.lists import Item, ListKind
 from app.services.reminders import REPEAT_LABELS
-from app.timeutils import fmt_date, fmt_datetime_relative, fmt_day_relative, fmt_time
+from app.timeutils import (
+    MONTHS_GEN,
+    fmt_date,
+    fmt_datetime_relative,
+    fmt_day_relative,
+    fmt_time,
+)
+from app.weather import DayForecast
 
 TELEGRAM_LIMIT = 4096
 
@@ -197,4 +206,96 @@ def format_notes(notes: Sequence[Note], tz: ZoneInfo) -> str:
         saved = note.created_at.astimezone(tz).strftime("%d.%m")
         lines.append(f"• {esc(note.text)} <i>({saved})</i>")
     lines += ["", "<i>Спросить можно своими словами: «какой код от домофона?»</i>"]
+    return "\n".join(lines)
+
+
+# --- погода, важные даты, привычки, память ---
+
+
+def plural(number: int, one: str, few: str, many: str) -> str:
+    """Русское согласование с числом: 1 день, 3 дня, 7 дней."""
+    tail = abs(number) % 100
+    if 11 <= tail <= 14:
+        return many
+    last = tail % 10
+    if last == 1:
+        return one
+    return few if 2 <= last <= 4 else many
+
+
+def days_left_text(days: int) -> str:
+    if days == 0:
+        return "сегодня"
+    if days == 1:
+        return "завтра"
+    return f"через {days} {plural(days, 'день', 'дня', 'дней')}"
+
+
+def weather_line(city: str | None, forecast: DayForecast) -> str:
+    """«🌤 Токио: +8…+15°, переменная облачность, осадки 20%» и совет про зонт."""
+    place = f"<b>{esc(city)}</b>: " if city else ""
+    line = f"{forecast.emoji} {place}{esc(forecast.summary())}"
+    if forecast.rain_likely:
+        line += "\n☔ Возьми зонт."
+    return line
+
+
+def date_line(entry: Upcoming) -> str:
+    """«🎂 День рождения мамы — через 3 дня, 5 марта (исполняется 60)»."""
+    when = f"{entry.when.day} {MONTHS_GEN[entry.when.month - 1]}"
+    line = f"🎂 {esc(entry.item.title)} — {days_left_text(entry.days_left)}, {when}"
+    if entry.years is not None:
+        line += f" (исполняется {entry.years})"
+    return line
+
+
+def format_dates(entries: Sequence[Upcoming]) -> str:
+    if not entries:
+        return (
+            "🎂 Важных дат пока нет.\n\n"
+            "Напиши, например: «день рождения мамы 5 марта» — напомню за неделю, за три дня, "
+            "за день и в сам день."
+        )
+    lines = ["🎂 <b>Важные даты</b>", ""]
+    lines += [date_line(entry) for entry in entries]
+    lines += ["", "<i>Напоминаю за неделю, за три дня, за день и в сам день.</i>"]
+    return "\n".join(lines)
+
+
+def habit_label(state: HabitState) -> str:
+    """Простой текст для строки и кнопки: «✅ Зарядка · 🔥 5»."""
+    label = ("✅ " if state.done_today else "▫️ ") + state.habit.title
+    if state.streak:
+        label += f" · 🔥 {state.streak}"
+    return label
+
+
+def format_habits(states: Sequence[HabitState]) -> str:
+    if not states:
+        return (
+            "🔥 Привычек пока нет.\n\n"
+            "Заведи свою — напиши, например: «хочу каждый день делать зарядку» или "
+            "«привычка: читать 20 минут, напоминай в 21:00»."
+        )
+    done = sum(1 for s in states if s.done_today)
+    lines = [f"🔥 <b>Привычки — сегодня {done} из {len(states)}</b>", ""]
+    for state in states:
+        line = esc(habit_label(state))
+        if state.habit.reminder_time:
+            line += f" <i>(напоминание в {state.habit.reminder_time})</i>"
+        lines.append(line)
+    lines += ["", "<i>Нажми на привычку, чтобы отметить. 🔥 — дней подряд.</i>"]
+    return "\n".join(lines)
+
+
+def format_facts(facts: Sequence[UserFact]) -> str:
+    if not facts:
+        return (
+            "🧠 Пока я ничего о тебе не запомнил.\n\n"
+            "Расскажи о себе в разговоре — например, «мою жену зовут Аня» или «я не ем мясо». "
+            "Я буду учитывать это в ответах."
+        )
+    lines = ["🧠 <b>Что я о тебе помню</b>", ""]
+    lines += [f"• {esc(fact.text)}" for fact in facts]
+    lines += ["", "<i>Нажми на кнопку, чтобы я это забыл.</i>"]
     return "\n".join(lines)

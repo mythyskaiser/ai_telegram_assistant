@@ -15,8 +15,10 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 
-from app.bot.formatting import alarm_line, item_label
-from app.db.models import Reminder, User
+from app.bot.formatting import alarm_line, habit_label, item_label
+from app.db.models import Reminder, User, UserFact
+from app.services.dates import Upcoming
+from app.services.habits import HabitState
 from app.services.lists import Item, ListKind
 
 BTN_TODAY = "📅 Сегодня"
@@ -25,6 +27,8 @@ BTN_MAIL = "📬 Почта"
 BTN_SHOP = "🛒 Покупки"
 BTN_TODO = "✅ Дела"
 BTN_ALARMS = "⏰ Будильники"
+BTN_HABITS = "🔥 Привычки"
+BTN_SETTINGS = "⚙️ Настройки"
 
 MAX_LIST_BUTTONS = 40
 MAX_BUTTON_TEXT = 40
@@ -57,12 +61,31 @@ class SettingsCb(CallbackData, prefix="st"):
     value: str = ""
 
 
+class HabitCb(CallbackData, prefix="hb"):
+    action: str  # toggle — в списке привычек, done — под напоминанием
+    habit_id: int
+
+
+class FactCb(CallbackData, prefix="fa"):
+    fact_id: int
+    in_list: bool = False  # кнопка из списка /me, а не под сообщением «Запомнил»
+
+
+class DateCb(CallbackData, prefix="dt"):
+    date_id: int
+
+
+class EveningCb(CallbackData, prefix="ev"):
+    action: str  # habits | move | plan
+
+
 def main_menu() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=BTN_TODAY), KeyboardButton(text=BTN_WEEK)],
             [KeyboardButton(text=BTN_MAIL), KeyboardButton(text=BTN_SHOP)],
             [KeyboardButton(text=BTN_TODO), KeyboardButton(text=BTN_ALARMS)],
+            [KeyboardButton(text=BTN_HABITS), KeyboardButton(text=BTN_SETTINGS)],
         ],
         resize_keyboard=True,
         input_field_placeholder="Спроси или попроси что-нибудь…",
@@ -140,17 +163,123 @@ def fired_alarm_keyboard(alarm_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def confirm_keyboard(action_id: str, yes: str = "Да, отменить") -> InlineKeyboardMarkup:
+def confirm_keyboard(action_id: str, yes: str, no: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=f"🗑 {yes}", callback_data=ConfirmCb(action_id=action_id, ok=True).pack()
+                    text=yes, callback_data=ConfirmCb(action_id=action_id, ok=True).pack()
                 ),
                 InlineKeyboardButton(
-                    text="Нет, оставить",
-                    callback_data=ConfirmCb(action_id=action_id, ok=False).pack(),
+                    text=no, callback_data=ConfirmCb(action_id=action_id, ok=False).pack()
                 ),
+            ]
+        ]
+    )
+
+
+def habits_keyboard(states: Sequence[HabitState]) -> InlineKeyboardMarkup | None:
+    """Кнопка на каждую привычку: нажатие ставит или снимает отметку за сегодня."""
+    if not states:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=_short(habit_label(state)),
+                    callback_data=HabitCb(action="toggle", habit_id=state.habit.id).pack(),
+                )
+            ]
+            for state in states[:MAX_LIST_BUTTONS]
+        ]
+    )
+
+
+def habit_reminder_keyboard(habit_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Сделано",
+                    callback_data=HabitCb(action="done", habit_id=habit_id).pack(),
+                )
+            ]
+        ]
+    )
+
+
+def saved_fact_keyboard(fact_id: int) -> InlineKeyboardMarkup:
+    """Кнопка под сообщением «Запомнил: …»."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Забыть", callback_data=FactCb(fact_id=fact_id).pack())]
+        ]
+    )
+
+
+def facts_keyboard(facts: Sequence[UserFact]) -> InlineKeyboardMarkup | None:
+    if not facts:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=_short("❌ " + fact.text),
+                    callback_data=FactCb(fact_id=fact.id, in_list=True).pack(),
+                )
+            ]
+            for fact in facts[:MAX_LIST_BUTTONS]
+        ]
+    )
+
+
+def dates_keyboard(entries: Sequence[Upcoming]) -> InlineKeyboardMarkup | None:
+    if not entries:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=_short("❌ " + entry.item.title),
+                    callback_data=DateCb(date_id=entry.item.id).pack(),
+                )
+            ]
+            for entry in entries[:MAX_LIST_BUTTONS]
+        ]
+    )
+
+
+def evening_keyboard(*, habits_left: bool, can_move: bool) -> InlineKeyboardMarkup | None:
+    """Кнопки под вечерними итогами."""
+    rows = []
+    if habits_left:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🔥 Отметить привычки", callback_data=EveningCb(action="habits").pack()
+                )
+            ]
+        )
+    if can_move:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="➡️ Перенести несделанное на завтра",
+                    callback_data=EveningCb(action="move").pack(),
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+def tomorrow_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🧩 Разложить дела по времени",
+                    callback_data=EveningCb(action="plan").pack(),
+                )
             ]
         ]
     )
@@ -195,18 +324,31 @@ def settings_keyboard(user: User, *, google_connected: bool) -> InlineKeyboardMa
         return "● " if active else ""
 
     # В данных кнопки двоеточие занято под разделитель, поэтому время пишется через точку.
-    digest = user.digest_time.replace(":", ".") if user.digest_enabled else "off"
+    morning = user.digest_time.replace(":", ".") if user.digest_enabled else "off"
+    evening = user.evening_time.replace(":", ".") if user.evening_enabled else "off"
     lead = user.reminder_lead_minutes if user.event_reminders_enabled else 0
     rows = [
         [
-            button(f"{mark(digest == value)}🌅 {label}", "digest", value)
-            for value, label in (("07.00", "07"), ("08.00", "08"), ("09.00", "09"), ("off", "выкл"))
+            button(f"{mark(morning == value)}🌅 {label}", "digest", value)
+            for value, label in (
+                ("07.00", "7:00"),
+                ("07.30", "7:30"),
+                ("08.00", "8:00"),
+                ("off", "выкл"),
+            )
+        ],
+        [
+            button(f"{mark(evening == value)}🌙 {label}", "evening", value)
+            for value, label in (("20.00", "20"), ("21.00", "21"), ("22.00", "22"), ("off", "выкл"))
         ],
         [
             button(f"{mark(lead == value)}🔔 {label}", "lead", str(value))
             for value, label in ((10, "10м"), (30, "30м"), (60, "1ч"), (0, "выкл"))
         ],
-        [button("🌍 Часовой пояс", "tz")],
+        [
+            button(f"📬 Письма: {'вкл' if user.mail_alerts_enabled else 'выкл'}", "mail"),
+            button("🌍 Город и пояс", "tz"),
+        ],
     ]
     if google_connected:
         rows.append([button("🗓 Календари", "calendars"), button("🔌 Отключить Google", "google")])

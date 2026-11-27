@@ -32,6 +32,8 @@ class CalendarEvent:
     location: str | None = None
     description: str | None = None
     link: str | None = None
+    # У отдельного повтора регулярного события — идентификатор всей серии.
+    series_id: str | None = None
 
     @property
     def calendar_title(self) -> str:
@@ -68,6 +70,7 @@ def parse_event(raw: dict[str, Any], calendar: str, tz: ZoneInfo) -> CalendarEve
         location=raw.get("location"),
         description=raw.get("description"),
         link=raw.get("htmlLink"),
+        series_id=raw.get("recurringEventId"),
     )
 
 
@@ -85,6 +88,32 @@ def _time_fields(
         "start": {"dateTime": start.isoformat(), "timeZone": tz.key},
         "end": {"dateTime": end.isoformat(), "timeZone": tz.key},
     }
+
+
+_RRULE: dict[str, str] = {
+    "daily": "FREQ=DAILY",
+    "weekdays": "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
+    "weekly": "FREQ=WEEKLY",
+    "monthly": "FREQ=MONTHLY",
+    "yearly": "FREQ=YEARLY",
+}
+
+
+def build_recurrence(
+    repeat: str, until: dt.date | None, *, all_day: bool, tz: ZoneInfo
+) -> list[str] | None:
+    """Правило повторения в формате iCalendar; None, если событие разовое."""
+    rule = _RRULE.get(repeat)
+    if rule is None:
+        return None
+    if until is not None:
+        if all_day:
+            rule += f";UNTIL={until.strftime('%Y%m%d')}"
+        else:
+            # Для событий со временем граница задаётся моментом в UTC: конец названного дня.
+            last_moment = dt.datetime.combine(until, dt.time(23, 59, 59), tz).astimezone(dt.UTC)
+            rule += f";UNTIL={last_moment.strftime('%Y%m%dT%H%M%SZ')}"
+    return [f"RRULE:{rule}"]
 
 
 class CalendarService:
@@ -192,12 +221,17 @@ class CalendarService:
         all_day: bool = False,
         location: str | None = None,
         description: str | None = None,
+        repeat: str = "none",
+        repeat_until: dt.date | None = None,
     ) -> CalendarEvent:
         body: dict[str, Any] = {"summary": title, **_time_fields(start, end, all_day, self._tz)}
         if location:
             body["location"] = location
         if description:
             body["description"] = description
+        recurrence = build_recurrence(repeat, repeat_until, all_day=all_day, tz=self._tz)
+        if recurrence:
+            body["recurrence"] = recurrence
         raw = await self._client.post(f"{self._calendar_url(key)}/events", json=body)
         return parse_event(raw, key, self._tz)
 
@@ -242,6 +276,26 @@ class CalendarService:
         except GoogleApiError as exc:
             if exc.status not in (404, 410):  # уже удалено — цель достигнута
                 raise
+
+
+def overlapping(
+    events: Iterable[CalendarEvent],
+    start: dt.datetime,
+    end: dt.datetime,
+    *,
+    exclude_ids: Iterable[str] = (),
+) -> list[CalendarEvent]:
+    """События со временем, которые пересекаются с интервалом. События на весь день не в счёт."""
+    skip = set(exclude_ids)
+    return [
+        e
+        for e in events
+        if not e.all_day
+        and e.start < end
+        and e.end > start
+        and e.id not in skip
+        and (e.series_id is None or e.series_id not in skip)
+    ]
 
 
 def free_slots(

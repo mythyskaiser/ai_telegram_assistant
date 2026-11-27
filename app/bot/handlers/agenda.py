@@ -60,11 +60,13 @@ async def cmd_mail(message: Message, deps: Deps, session: AsyncSession, user: Us
 
 
 @router.message(Command("digest"))
-async def cmd_digest(message: Message, deps: Deps, session: AsyncSession, user: User) -> None:
+@router.message(Command("morning"))
+async def cmd_morning(message: Message, deps: Deps, session: AsyncSession, user: User) -> None:
+    """Утреннее сообщение прямо сейчас."""
     async with _typing(message):
-        text = await views.digest(deps, session, user)
+        text = await views.morning(deps, session, user)
     if not user.digest_enabled:
-        text += "\n\n<i>Присылать такую сводку каждое утро — /settings</i>"
+        text += "\n\n<i>Присылать такое сообщение каждое утро — /settings</i>"
     await send_html(deps.bot, message.chat.id, text)
 
 

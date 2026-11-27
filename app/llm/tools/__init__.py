@@ -6,6 +6,22 @@
 from app.llm.tools.base import registry
 from app.llm.tools.registry import Confirmation, ToolContext, ToolRegistry
 
-from . import alarms, calendar, lists, mail, notes, settings  # noqa: F401  isort: skip
+# Порядок импорта задаёт порядок инструментов в запросе к модели, и он важен. Когда список
+# открывал set_alarm, модель при нескольких одновременных вызовах время от времени добавляла
+# лишний будильник (5 запросов из 12 на openai/gpt-6-luna-pro). Со списком, который начинается
+# с чтения календаря, лишних вызовов не было. Поэтому сначала идут инструменты чтения.
+from . import (  # noqa: F401  isort: skip
+    calendar,
+    mail,
+    weather,
+    lists,
+    notes,
+    dates,
+    habits,
+    memory,
+    planning,
+    alarms,
+    settings,
+)
 
 __all__ = ["Confirmation", "ToolContext", "ToolRegistry", "registry"]

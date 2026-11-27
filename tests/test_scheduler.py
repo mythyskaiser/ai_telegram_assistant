@@ -145,7 +145,7 @@ async def test_event_reminders_can_be_disabled(
     assert await jobs.scan_calendar_events(deps) == 0
 
 
-async def test_morning_digest_is_sent_once_a_day(
+async def test_morning_message_is_sent_once_a_day(
     deps: Deps, telegram: FakeTelegram, google: FakeGoogle, connected_user: User
 ) -> None:
     local_now = now_for(connected_user)
@@ -157,32 +157,34 @@ async def test_morning_digest_is_sent_once_a_day(
     async with deps.db.session() as session:
         stored = await session.get(User, USER_ID)
         assert stored is not None
-        stored.digest_enabled = True
         stored.digest_time = local_now.strftime("%H:%M")
         await lists.add_items(session, USER_ID, "todo", [lists.NewItem("Оплатить интернет")])
         await session.commit()
 
-    assert await jobs.send_digests(deps) == 1
+    assert await jobs.send_morning(deps) == 1
     text = telegram.last_text
     assert "Доброе утро, Иван" in text and "Планёрка" in text
     assert "Оплатить интернет" in text and "Отчёт" in text and "СЕКРЕТ" not in text
-    assert await jobs.send_digests(deps) == 0
+    assert "в каком ты городе" in text  # город не задан — бот просит его назвать
+    assert await jobs.send_morning(deps) == 0
     assert len([c for c in telegram.calls if isinstance(c, SendMessage)]) == 1
 
 
-async def test_digest_is_not_sent_long_after_its_time(
+async def test_scheduled_message_is_not_sent_long_after_its_time(
     deps: Deps, telegram: FakeTelegram, user: User
 ) -> None:
     local_now = now_for(user)
     if local_now.hour < 3:  # сутки только начались: «три часа назад» было бы вчера
         return
+    late = (local_now - dt.timedelta(hours=3)).strftime("%H:%M")
     async with deps.db.session() as session:
         stored = await session.get(User, USER_ID)
         assert stored is not None
-        stored.digest_enabled = True
-        stored.digest_time = (local_now - dt.timedelta(hours=3)).strftime("%H:%M")
+        stored.digest_time = stored.evening_time = late
         await session.commit()
-    assert await jobs.send_digests(deps) == 0
+    assert await jobs.send_morning(deps) == 0
+    assert await jobs.send_evening(deps) == 0
+    assert telegram.calls == []
 
 
 async def test_cleanup_removes_stale_rows(deps: Deps, user: User) -> None:
@@ -209,5 +211,5 @@ async def test_cleanup_removes_stale_rows(deps: Deps, user: User) -> None:
 def test_scheduler_has_all_jobs(deps: Deps) -> None:
     scheduler = jobs.build_scheduler(deps)
     assert {job.id for job in scheduler.get_jobs()} == {
-        "reminders", "calendar_scan", "digests", "cleanup",
+        "reminders", "calendar_scan", "morning", "evening", "habits", "mail_alerts", "cleanup",
     }  # fmt: skip

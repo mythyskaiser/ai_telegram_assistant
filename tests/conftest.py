@@ -41,7 +41,9 @@ from app.google.oauth import SCOPES, GoogleOAuth, TokenCipher
 from app.llm.agent import Agent
 from app.llm.tools import registry
 from app.timeutils import utcnow
+from app.weather import WeatherService
 from tests.fake_google import FakeGoogle
+from tests.fake_weather import FakeWeather, fake_internet
 
 USER_ID = 1001
 TZ = "Asia/Tokyo"
@@ -243,8 +245,17 @@ def google() -> FakeGoogle:
 
 
 @pytest.fixture
+def weather() -> FakeWeather:
+    return FakeWeather()
+
+
+@pytest.fixture
 async def deps(
-    settings: Settings, telegram: FakeTelegram, llm: FakeLLM, google: FakeGoogle
+    settings: Settings,
+    telegram: FakeTelegram,
+    llm: FakeLLM,
+    google: FakeGoogle,
+    weather: FakeWeather,
 ) -> AsyncIterator[Deps]:
     """Зависимости приложения с подменёнными внешними сервисами.
 
@@ -254,7 +265,7 @@ async def deps(
     global _SHARED_DEPS, _DISPATCHER
     db = Database(settings.database_url)
     await db.create_schema()
-    http = httpx.AsyncClient(transport=google.transport())
+    http = httpx.AsyncClient(transport=fake_internet(google, weather))
     oauth = GoogleOAuth(
         client_id=settings.google_client_id,
         client_secret=settings.google_client_secret.get_secret_value(),
@@ -268,10 +279,13 @@ async def deps(
         session=telegram,
         default=DefaultBotProperties(parse_mode="HTML"),
     )
-    agent = Agent(llm, model="test-model", registry=registry, google=gateway)  # type: ignore[arg-type]
+    weather_service = WeatherService(http)
+    agent = Agent(  # type: ignore[arg-type]
+        llm, model="test-model", registry=registry, google=gateway, weather=weather_service
+    )
     fresh = Deps(
-        settings=settings, db=db, bot=bot, http=http, google=gateway, agent=agent,
-        bot_username="test_bot",
+        settings=settings, db=db, bot=bot, http=http, google=gateway, weather=weather_service,
+        agent=agent, bot_username="test_bot",
     )  # fmt: skip
     if _SHARED_DEPS is None:
         _SHARED_DEPS = fresh

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from aiogram import Router
+from aiogram import F, Router
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,7 +15,7 @@ from app.bot.handlers.google import (
     disconnect_google,
     send_connect_link,
 )
-from app.bot.keyboards import SettingsCb
+from app.bot.keyboards import BTN_SETTINGS, SettingsCb
 from app.bot.sending import edit_or_ignore
 from app.db.models import User
 from app.deps import Deps
@@ -27,13 +27,15 @@ from app.timeutils import fmt_time, tz_offset
 router = Router(name="settings")
 
 TZ_HELP = (
-    "🌍 Чтобы сменить часовой пояс, отправь команду с названием пояса, например:\n"
-    "<code>/tz Europe/Moscow</code>\n<code>/tz Asia/Tokyo</code>\n\n"
-    "Или просто напиши мне: «я сейчас в Новосибирске» — пояс подберу сам."
+    "🌍 Проще всего написать мне свой город: «я в Новосибирске». Я подстрою часовой пояс и буду "
+    "присылать погоду.\n\n"
+    "Если нужен именно пояс без города, отправь команду:\n"
+    "<code>/tz Europe/Moscow</code>"
 )
 
 
 @router.message(Command("settings"))
+@router.message(F.text == BTN_SETTINGS)
 async def cmd_settings(message: Message, deps: Deps, session: AsyncSession, user: User) -> None:
     text, keyboard = await views.settings_view(deps, session, user)
     await message.answer(text, reply_markup=keyboard)
@@ -70,7 +72,25 @@ async def on_settings_button(
     notice = ""
     if action == "digest":
         users.set_digest(user, value.replace(".", ":"))
-        notice = f"Сводка в {user.digest_time}" if user.digest_enabled else "Сводка выключена"
+        notice = (
+            f"Утреннее сообщение в {user.digest_time}"
+            if user.digest_enabled
+            else "Утреннее сообщение выключено"
+        )
+    elif action == "evening":
+        users.set_evening(user, value.replace(".", ":"))
+        notice = (
+            f"Вечерние итоги в {user.evening_time}"
+            if user.evening_enabled
+            else "Вечерние итоги выключены"
+        )
+    elif action == "mail":
+        user.mail_alerts_enabled = not user.mail_alerts_enabled
+        notice = (
+            "Буду писать о важных письмах"
+            if user.mail_alerts_enabled
+            else "Уведомления о письмах выключены"
+        )
     elif action == "lead":
         users.set_reminder_lead(user, int(value))
         notice = (

@@ -6,6 +6,7 @@ from typing import Any
 
 from pydantic import Field
 
+from app.db.models import User
 from app.errors import AssistantError
 from app.llm.tools.base import registry
 from app.llm.tools.registry import ToolArgs, ToolContext
@@ -14,14 +15,25 @@ from app.timeutils import tz_offset
 
 
 class UpdateSettingsArgs(ToolArgs):
+    city: str | None = Field(
+        default=None,
+        description="Город, где находится пользователь: «Москва», «Токио». По нему берётся "
+        "погода, а часовой пояс подстраивается автоматически.",
+    )
     timezone: str | None = Field(
         default=None,
-        description="Часовой пояс в формате IANA, например Europe/Moscow или Asia/Tokyo. "
-        "Если пользователь назвал город — подбери его пояс сам.",
+        description="Часовой пояс в формате IANA, например Europe/Moscow. Нужен, только если "
+        "пользователь назвал именно пояс, а не город.",
     )
     digest_time: str | None = Field(
         default=None,
-        description="Время ежедневной утренней сводки в формате ЧЧ:ММ или «off», чтобы выключить.",
+        description="Время утреннего сообщения (погода, план дня, письма) в формате ЧЧ:ММ "
+        "или «off», чтобы выключить.",
+    )
+    evening_time: str | None = Field(
+        default=None,
+        description="Время вечернего сообщения (итоги дня и планы на завтра) в формате ЧЧ:ММ "
+        "или «off».",
     )
     event_reminder_minutes: int | None = Field(
         default=None,
@@ -29,36 +41,69 @@ class UpdateSettingsArgs(ToolArgs):
         le=1440,
         description="За сколько минут напоминать о событиях календаря. 0 — не напоминать.",
     )
+    mail_alerts: bool | None = Field(
+        default=None, description="Присылать ли уведомления о важных письмах."
+    )
+    quiet_hours: str | None = Field(
+        default=None,
+        description="Тихие часы, когда бот не присылает уведомления о письмах: «23:00-07:00» "
+        "или «off».",
+    )
+
+
+def settings_to_dict(user: User) -> dict[str, Any]:
+    tz = users.tz_of(user)
+    quiet = "off" if user.quiet_start == user.quiet_end else f"{user.quiet_start}-{user.quiet_end}"
+    return {
+        "city": user.city or "не задан",
+        "timezone": f"{user.timezone} ({tz_offset(tz)})",
+        "local_time": users.now_for(user).isoformat(timespec="minutes"),
+        "morning_message": user.digest_time if user.digest_enabled else "off",
+        "evening_message": user.evening_time if user.evening_enabled else "off",
+        "event_reminder_minutes": (
+            user.reminder_lead_minutes if user.event_reminders_enabled else 0
+        ),
+        "mail_alerts": user.mail_alerts_enabled,
+        "quiet_hours": quiet,
+    }
 
 
 @registry.tool(
     "update_settings",
-    """Меняет настройки пользователя: часовой пояс («я переехал в Москву»), время утренней
-    сводки («присылай сводку в 8:30», «отключи сводку»), интервал напоминаний о событиях
-    календаря («напоминай о встречах за час»). Передавай только то, что меняется.""",
+    """Меняет настройки пользователя: город («я в Москве», «я переехал в Токио»), время
+    утреннего и вечернего сообщений («присылай сводку в 8:30», «итоги дня в 22:00», «отключи
+    вечерние итоги»), напоминания о событиях («напоминай о встречах за час»), уведомления о
+    важных письмах и тихие часы. Передавай только то, что меняется.""",
 )
 async def update_settings(ctx: ToolContext, args: UpdateSettingsArgs) -> dict[str, Any]:
-    if args.timezone is None and args.digest_time is None and args.event_reminder_minutes is None:
+    if not args.model_fields_set or all(getattr(args, f) is None for f in args.model_fields_set):
         raise AssistantError("не указано, что изменить")
+    user = ctx.user
     try:
+        if args.city is not None:
+            place = await ctx.weather.find_place(args.city)
+            if place is None:
+                raise AssistantError(
+                    f"не нашёл город «{args.city}». Уточни название у пользователя."
+                )
+            users.set_place(
+                user, city=place.name, latitude=place.latitude, longitude=place.longitude
+            )
+            if place.timezone and args.timezone is None:
+                users.set_timezone(user, place.timezone)
         if args.timezone is not None:
-            users.set_timezone(ctx.user, args.timezone)
+            users.set_timezone(user, args.timezone)
         if args.digest_time is not None:
-            users.set_digest(ctx.user, args.digest_time)
+            users.set_digest(user, args.digest_time)
+        if args.evening_time is not None:
+            users.set_evening(user, args.evening_time)
         if args.event_reminder_minutes is not None:
-            users.set_reminder_lead(ctx.user, args.event_reminder_minutes)
+            users.set_reminder_lead(user, args.event_reminder_minutes)
+        if args.mail_alerts is not None:
+            user.mail_alerts_enabled = args.mail_alerts
+        if args.quiet_hours is not None:
+            users.set_quiet_hours(user, args.quiet_hours)
     except ValueError as exc:
         raise AssistantError(str(exc)) from exc
     await ctx.session.flush()
-    user = ctx.user
-    return {
-        "status": "updated",
-        "settings": {
-            "timezone": f"{user.timezone} ({tz_offset(ctx.tz)})",
-            "local_time": ctx.now.isoformat(timespec="minutes"),
-            "digest": user.digest_time if user.digest_enabled else "off",
-            "event_reminder_minutes": (
-                user.reminder_lead_minutes if user.event_reminders_enabled else 0
-            ),
-        },
-    }
+    return {"status": "updated", "settings": settings_to_dict(user)}

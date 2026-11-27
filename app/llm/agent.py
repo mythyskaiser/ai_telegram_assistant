@@ -16,9 +16,10 @@ from app.db.models import User
 from app.errors import LLMError
 from app.google.gateway import GoogleGateway
 from app.llm.prompts import build_system_prompt
-from app.llm.tools.registry import Confirmation, ToolContext, ToolRegistry
-from app.services import history
+from app.llm.tools.registry import Confirmation, SavedFact, ToolContext, ToolRegistry
+from app.services import facts, history
 from app.services.users import now_for
+from app.weather import WeatherService
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +32,8 @@ class AgentReply:
     text: str
     # Подтверждения, которые бот должен показать пользователю кнопками.
     confirmations: list[Confirmation] = field(default_factory=list)
+    # Факты, которые ассистент запомнил в этом ходе: бот покажет их с кнопкой «Забыть».
+    saved_facts: list[SavedFact] = field(default_factory=list)
     tools_used: list[str] = field(default_factory=list)
 
 
@@ -47,6 +50,7 @@ class Agent:
         model: str,
         registry: ToolRegistry,
         google: GoogleGateway,
+        weather: WeatherService,
         max_tool_rounds: int = 6,
         request_timeout: float = 45.0,
         history_max_messages: int = 30,
@@ -56,6 +60,7 @@ class Agent:
         self._model = model
         self._registry = registry
         self._google = google
+        self._weather = weather
         self._max_tool_rounds = max_tool_rounds
         self._request_timeout = request_timeout
         self._history_max_messages = history_max_messages
@@ -63,10 +68,14 @@ class Agent:
 
     async def run(self, session: AsyncSession, user: User, text: str) -> AgentReply:
         """Обрабатывает одну реплику пользователя и возвращает ответ ассистента."""
-        ctx = ToolContext(session=session, user=user, google=self._google)
+        ctx = ToolContext(session=session, user=user, google=self._google, weather=self._weather)
         account = await self._google.account(session, user.id)
         system = build_system_prompt(
-            user, now_for(user), account, google_configured=self._google.configured
+            user,
+            now_for(user),
+            account,
+            google_configured=self._google.configured,
+            known_facts=await facts.list_all(session, user.id),
         )
         past = await history.load(
             session,
@@ -128,7 +137,12 @@ class Agent:
         turn.append({"role": "assistant", "content": answer})
         await history.append(session, user.id, turn)
         await session.commit()
-        return AgentReply(text=answer, confirmations=ctx.confirmations, tools_used=tools_used)
+        return AgentReply(
+            text=answer,
+            confirmations=ctx.confirmations,
+            saved_facts=ctx.saved_facts,
+            tools_used=tools_used,
+        )
 
     async def _complete(
         self,

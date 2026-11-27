@@ -22,6 +22,7 @@ from app.db.models import User
 from app.errors import AssistantError
 from app.google.gateway import GoogleGateway
 from app.services.users import now_for, tz_of
+from app.weather import WeatherService
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +53,16 @@ class Confirmation:
 
     action_id: str
     text: str
+    yes_label: str = "🗑 Да, отменить"
+    no_label: str = "Нет, оставить"
+
+
+@dataclass(frozen=True)
+class SavedFact:
+    """Факт, который ассистент только что запомнил: бот сообщит об этом и даст кнопку «Забыть»."""
+
+    fact_id: int
+    text: str
 
 
 @dataclass
@@ -61,7 +72,9 @@ class ToolContext:
     session: AsyncSession
     user: User
     google: GoogleGateway
+    weather: WeatherService
     confirmations: list[Confirmation] = field(default_factory=list)
+    saved_facts: list[SavedFact] = field(default_factory=list)
 
     @property
     def tz(self) -> ZoneInfo:

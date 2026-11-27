@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import datetime as dt
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field
 
 from app.errors import AssistantError
-from app.google.calendar import CalendarEvent, free_slots
+from app.google.calendar import CalendarEvent, CalendarService, free_slots, overlapping
 from app.llm.tools.base import CalendarKey, registry
 from app.llm.tools.registry import Confirmation, ToolArgs, ToolContext
 from app.services import actions
 from app.timeutils import day_bounds, fmt_datetime_relative, fmt_time, localize, parse_hhmm
+
+EventRepeat = Literal["none", "daily", "weekdays", "weekly", "monthly", "yearly"]
 
 MAX_RANGE_DAYS = 92
 DESCRIPTION_LIMIT = 200
@@ -37,7 +39,32 @@ def event_to_dict(event: CalendarEvent) -> dict[str, Any]:
         data["location"] = event.location
     if event.description:
         data["description"] = event.description[:DESCRIPTION_LIMIT]
+    if event.series_id:
+        # Это один повтор регулярного события. По series_id меняется или отменяется вся серия.
+        data["repeats"] = True
+        data["series_id"] = event.series_id
     return data
+
+
+async def find_conflicts(
+    service: CalendarService,
+    start: dt.datetime,
+    end: dt.datetime,
+    *,
+    exclude_ids: tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
+    """События обоих календарей, с которыми пересекается интервал."""
+    events = await service.get_events(start, end)
+    return [event_to_dict(e) for e in overlapping(events, start, end, exclude_ids=exclude_ids)]
+
+
+def with_conflicts(result: dict[str, Any], conflicts: list[dict[str, Any]]) -> dict[str, Any]:
+    if conflicts:
+        result["conflicts"] = conflicts
+        result["warning"] = (
+            "время пересекается с другими событиями — обязательно скажи об этом пользователю"
+        )
+    return result
 
 
 def describe_event(event: CalendarEvent, now: dt.datetime) -> str:
@@ -104,12 +131,21 @@ class CreateEventArgs(ToolArgs):
     all_day: bool = Field(default=False, description="Событие на весь день, без времени.")
     location: str | None = Field(default=None, max_length=300, description="Место.")
     description: str | None = Field(default=None, max_length=2000, description="Описание.")
+    repeat: EventRepeat = Field(
+        default="none",
+        description="Повторение: none — разовое, daily — каждый день, weekdays — по будням, "
+        "weekly — каждую неделю в этот день недели, monthly — каждый месяц, yearly — каждый год.",
+    )
+    repeat_until: dt.date | None = Field(
+        default=None, description="Последний день повторений, если пользователь его назвал."
+    )
 
 
 @registry.tool(
     "create_calendar_event",
-    """Создаёт событие в рабочем или семейном календаре. Пример: «Запиши встречу с врачом на
-    завтра в 15:00 в семейный».""",
+    """Создаёт событие в рабочем или семейном календаре, разовое или повторяющееся. Примеры:
+    «Запиши встречу с врачом на завтра в 15:00 в семейный», «каждый вторник в 10:00 планёрка».
+    В ответе может прийти conflicts — события, с которыми новое пересекается по времени.""",
 )
 async def create_calendar_event(ctx: ToolContext, args: CreateEventArgs) -> dict[str, Any]:
     start = localize(args.start, ctx.tz)
@@ -121,6 +157,8 @@ async def create_calendar_event(ctx: ToolContext, args: CreateEventArgs) -> dict
     if not args.all_day and end <= start:
         raise AssistantError("конец события должен быть позже начала")
     service = await ctx.google.calendar(ctx.session, ctx.user)
+    # Пересечения ищутся до создания, чтобы новое событие не попало в их список.
+    conflicts = [] if args.all_day else await find_conflicts(service, start, end)
     event = await service.create_event(
         args.calendar,
         title=args.title.strip(),
@@ -129,11 +167,15 @@ async def create_calendar_event(ctx: ToolContext, args: CreateEventArgs) -> dict
         all_day=args.all_day,
         location=args.location,
         description=args.description,
+        repeat=args.repeat,
+        repeat_until=args.repeat_until,
     )
     result: dict[str, Any] = {"status": "created", "event": event_to_dict(event)}
+    if args.repeat != "none":
+        result["repeat"] = args.repeat
     if not args.all_day and start < ctx.now:
         result["warning"] = "событие создано в прошлом — проверь дату"
-    return result
+    return with_conflicts(result, conflicts)
 
 
 class UpdateEventArgs(ToolArgs):
@@ -199,7 +241,11 @@ async def update_calendar_event(ctx: ToolContext, args: UpdateEventArgs) -> dict
         event = await service.move_event(args.calendar, args.event_id, args.move_to_calendar)
     elif event is current:
         raise AssistantError("не указано, что изменить")
-    return {"status": "updated", "event": event_to_dict(event)}
+    result: dict[str, Any] = {"status": "updated", "event": event_to_dict(event)}
+    if start is not None and end is not None and not current.all_day:
+        own = tuple(i for i in (args.event_id, current.series_id) if i)
+        return with_conflicts(result, await find_conflicts(service, start, end, exclude_ids=own))
+    return result
 
 
 class DeleteEventArgs(ToolArgs):

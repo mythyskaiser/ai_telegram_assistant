@@ -10,8 +10,8 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, ReplyKeyboardMarkup
 
-from app.bot.formatting import render_llm_text, split_message
-from app.bot.keyboards import confirm_keyboard
+from app.bot.formatting import esc, render_llm_text, split_message
+from app.bot.keyboards import confirm_keyboard, saved_fact_keyboard
 from app.llm.agent import AgentReply
 
 log = logging.getLogger(__name__)
@@ -48,7 +48,14 @@ async def send_agent_reply(message: Message, reply: AgentReply) -> None:
     for confirmation in reply.confirmations:
         await message.answer(
             f"❓ {render_llm_text(confirmation.text)}",
-            reply_markup=confirm_keyboard(confirmation.action_id),
+            reply_markup=confirm_keyboard(
+                confirmation.action_id, confirmation.yes_label, confirmation.no_label
+            ),
+        )
+    for fact in reply.saved_facts:
+        # Память пополняется без спроса, поэтому каждый новый факт виден и отменяется кнопкой.
+        await message.answer(
+            f"🧠 Запомнил: <i>{esc(fact.text)}</i>", reply_markup=saved_fact_keyboard(fact.fact_id)
         )
 
 

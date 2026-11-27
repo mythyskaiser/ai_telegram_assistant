@@ -8,7 +8,17 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import BotCommand, ErrorEvent
 
-from app.bot.handlers import agenda, alarms, chat, confirm, google, lists, settings, start
+from app.bot.handlers import (
+    agenda,
+    alarms,
+    chat,
+    confirm,
+    google,
+    life,
+    lists,
+    settings,
+    start,
+)
 from app.bot.middlewares import ContextMiddleware
 from app.deps import Deps
 
@@ -21,9 +31,12 @@ COMMANDS = [
     BotCommand(command="mail", description="Непрочитанные письма"),
     BotCommand(command="shop", description="Список покупок"),
     BotCommand(command="todo", description="Список дел"),
+    BotCommand(command="habits", description="Привычки"),
+    BotCommand(command="dates", description="Дни рождения и важные даты"),
     BotCommand(command="alarms", description="Будильники и напоминания"),
     BotCommand(command="notes", description="Заметки"),
-    BotCommand(command="digest", description="Сводка прямо сейчас"),
+    BotCommand(command="me", description="Что я о тебе помню"),
+    BotCommand(command="evening", description="Итоги дня и планы на завтра"),
     BotCommand(command="settings", description="Настройки"),
     BotCommand(command="connect", description="Подключить Google"),
     BotCommand(command="help", description="Что я умею"),
@@ -38,6 +51,7 @@ _private.include_routers(
     agenda.router,
     lists.router,
     alarms.router,
+    life.router,
     google.router,
     settings.router,
     confirm.router,

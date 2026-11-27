@@ -5,7 +5,17 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any
 
-from sqlalchemy import JSON, BigInteger, Date, ForeignKey, Index, String, Text
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Date,
+    ForeignKey,
+    Index,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, UTCDateTime
@@ -24,9 +34,26 @@ class User(Base):
     username: Mapped[str | None] = mapped_column(String(64))
     timezone: Mapped[str] = mapped_column(String(64))
 
-    digest_enabled: Mapped[bool] = mapped_column(default=False)
-    digest_time: Mapped[str] = mapped_column(String(5), default="08:00")
+    # Утреннее сообщение: погода, план дня, важные даты, письма.
+    digest_enabled: Mapped[bool] = mapped_column(default=True)
+    digest_time: Mapped[str] = mapped_column(String(5), default="07:30")
     digest_last_sent: Mapped[dt.date | None] = mapped_column(Date)
+
+    # Вечернее сообщение: итоги дня и планы на завтра.
+    evening_enabled: Mapped[bool] = mapped_column(default=True, server_default=text("1"))
+    evening_time: Mapped[str] = mapped_column(String(5), default="21:00", server_default="21:00")
+    evening_last_sent: Mapped[dt.date | None] = mapped_column(Date)
+
+    # Уведомления о важных письмах и часы, когда бот сам не пишет.
+    mail_alerts_enabled: Mapped[bool] = mapped_column(default=True, server_default=text("1"))
+    mail_alert_cursor: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
+    quiet_start: Mapped[str] = mapped_column(String(5), default="23:00", server_default="23:00")
+    quiet_end: Mapped[str] = mapped_column(String(5), default="07:00", server_default="07:00")
+
+    # Город для прогноза погоды.
+    city: Mapped[str | None] = mapped_column(String(128))
+    latitude: Mapped[float | None] = mapped_column()
+    longitude: Mapped[float | None] = mapped_column()
 
     event_reminders_enabled: Mapped[bool] = mapped_column(default=True)
     reminder_lead_minutes: Mapped[int] = mapped_column(default=30)
@@ -159,3 +186,59 @@ class PendingAction(Base):
     kind: Mapped[str] = mapped_column(String(32))
     payload: Mapped[dict[str, Any]] = mapped_column(JSON)
     created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
+class UserFact(Base):
+    """Устойчивый факт о пользователе. Все факты попадают в контекст каждого запроса к LLM."""
+
+    __tablename__ = "user_facts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    text: Mapped[str] = mapped_column(String(300))
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
+class ImportantDate(Base):
+    """День рождения, годовщина или другая дата, которая повторяется каждый год."""
+
+    __tablename__ = "important_dates"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    title: Mapped[str] = mapped_column(String(200))
+    month: Mapped[int] = mapped_column()
+    day: Mapped[int] = mapped_column()
+    # Год события, если известен: по нему считается возраст или число лет.
+    year: Mapped[int | None] = mapped_column()
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
+class Habit(Base):
+    __tablename__ = "habits"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    title: Mapped[str] = mapped_column(String(200))
+    # Местное время ежедневного напоминания «ЧЧ:ММ»; без него бот о привычке не напоминает.
+    reminder_time: Mapped[str | None] = mapped_column(String(5))
+    last_reminded: Mapped[dt.date | None] = mapped_column(Date)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
+class HabitLog(Base):
+    """Отметка «привычка выполнена» за конкретный день."""
+
+    __tablename__ = "habit_logs"
+    __table_args__ = (UniqueConstraint("habit_id", "day"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    habit_id: Mapped[int] = mapped_column(ForeignKey("habits.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"))
+    day: Mapped[dt.date] = mapped_column(Date)

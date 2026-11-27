@@ -376,14 +376,22 @@ async def test_settings_buttons_and_timezone_command(
     deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, user: User
 ) -> None:
     await tg.text("/settings")
-    assert "Утренняя сводка: выключена" in telegram.last_text
-    await tg.click(SettingsCb(action="digest", value="07.00").pack())
+    text = telegram.last_text
+    assert "Утреннее сообщение: в 07:30" in text and "Вечерние итоги: в 21:00" in text
+    assert "Город: не задан" in text and "Тихие часы: 23:00–07:00" in text
+
+    await tg.click(SettingsCb(action="digest", value="off").pack())
+    await tg.click(SettingsCb(action="evening", value="22.00").pack())
     await tg.click(SettingsCb(action="lead", value="60").pack())
+    await tg.click(SettingsCb(action="mail").pack())
     stored = await get_user(deps)
-    assert (stored.digest_enabled, stored.digest_time, stored.reminder_lead_minutes) == (
-        True, "07:00", 60,
+    assert (stored.digest_enabled, stored.evening_enabled, stored.evening_time) == (
+        False, True, "22:00",
     )  # fmt: skip
-    assert "Утренняя сводка: в 07:00" in telegram.last_text
+    assert (stored.reminder_lead_minutes, stored.mail_alerts_enabled) == (60, False)
+    text = telegram.last_text
+    assert "Утреннее сообщение: выключено" in text and "Вечерние итоги: в 22:00" in text
+    assert "Уведомления о важных письмах: выключены" in text
 
     await tg.text("/tz Europe/Moscow")
     assert "Europe/Moscow (UTC+03:00)" in telegram.last_text
