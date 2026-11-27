@@ -137,9 +137,15 @@ async def test_voice_is_transcribed_and_processed(
     assert "выключено" in telegram.last_text
 
     class FakeTranscriber:
+        ready = True
+
         async def transcribe(self, path: Path) -> str:
             assert path.read_bytes() == b"OggS"
+            self.ready = True
             return "что мне купить"
+
+        async def warm_up(self) -> None:
+            self.ready = True
 
     async def fake_download(self: Any, file: Any, destination: Path, **_: Any) -> None:
         destination.write_bytes(b"OggS")
@@ -154,6 +160,14 @@ async def test_voice_is_transcribed_and_processed(
 
     await tg.voice(duration=3600)
     assert "длиннее" in telegram.last_text
+
+    # Модель ещё не загружена: пользователь сразу узнаёт, почему придётся подождать.
+    deps.stt.ready = False
+    llm.say("Список покупок пуст")
+    telegram.clear()
+    await tg.voice()
+    assert "Готовлю распознавание речи" in telegram.texts[0]
+    assert telegram.texts[-2:] == ["🎙 <i>что мне купить</i>", "Список покупок пуст"]
 
 
 async def test_unknown_command_and_unsupported_content(

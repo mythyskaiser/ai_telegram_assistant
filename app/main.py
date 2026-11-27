@@ -25,7 +25,7 @@ from app.google.oauth import GoogleOAuth, TokenCipher
 from app.llm.agent import Agent, create_llm_client
 from app.llm.tools import registry
 from app.scheduler.jobs import build_scheduler
-from app.stt.transcriber import build_transcriber
+from app.stt.transcriber import Transcriber, build_transcriber
 from app.web.oauth_server import start_web_server
 
 log = logging.getLogger("app")
@@ -80,21 +80,46 @@ def build_bot(settings: Settings) -> Bot:
     )
 
 
+async def _warm_up_stt(stt: Transcriber) -> None:
+    try:
+        await stt.warm_up()
+    except Exception as exc:
+        # Чаще всего это сеть; длинная трассировка здесь только мешает увидеть причину.
+        log.error(
+            "не удалось подготовить распознавание речи (%s: %s); "
+            "попытка повторится на первом голосовом сообщении",
+            type(exc).__name__,
+            exc,
+        )
+
+
 async def run(settings: Settings | None = None, *, handle_signals: bool = True) -> None:
     settings = settings or get_settings()
     logging.basicConfig(
         level=settings.log_level.upper(),
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
     )
-    # Библиотеки на уровне INFO пишут в журнал адреса запросов, а в адресе Telegram — токен бота.
-    for noisy in ("httpx", "httpcore", "apscheduler.executors", "aiogram.event"):
+    # На уровне INFO библиотеки пишут в журнал адрес каждого запроса: это заглушает сообщения
+    # самого бота, а в адресах встречаются токены.
+    for noisy in (
+        "httpx",
+        "httpx2",
+        "httpcore",
+        "httpcore2",
+        "apscheduler.executors",
+        "apscheduler.scheduler",
+        "aiogram.event",
+    ):
         logging.getLogger(noisy).setLevel(logging.WARNING)
+    # Совет завести токен Hugging Face для скачивания открытой модели не нужен.
+    logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 
     db = Database(settings.database_url)
     await db.create_schema()
     bot = build_bot(settings)
     web_runner = None
     scheduler = None
+    warm_up = None
     async with httpx.AsyncClient(timeout=20) as http:
         deps = build_deps(settings, bot, db, http)
         try:
@@ -115,9 +140,15 @@ async def run(settings: Settings | None = None, *, handle_signals: bool = True) 
             scheduler = build_scheduler(deps)
             scheduler.start()
 
+            if deps.stt is not None:
+                # Модель речи готовится в фоне, чтобы первое голосовое не ждало её загрузки.
+                warm_up = asyncio.create_task(_warm_up_stt(deps.stt))
+
             log.info("бот @%s запущен, модель %s", me.username, settings.llm_model)
             await build_dispatcher(deps).start_polling(bot, handle_signals=handle_signals)
         finally:
+            if warm_up is not None:
+                warm_up.cancel()
             if scheduler is not None:
                 scheduler.shutdown(wait=False)
             if web_runner is not None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import tempfile
+import time
 from pathlib import Path
 
 from aiogram import F, Router
@@ -23,6 +24,12 @@ router = Router(name="chat")
 # Ограничение Bot API на скачивание файлов.
 MAX_FILE_BYTES = 20 * 1024 * 1024
 
+STT_LOADING = (
+    "⏳ Готовлю распознавание речи: при первом запуске модель скачивается, это может занять "
+    "несколько минут. Запись обработаю, как только модель загрузится. "
+    "Текстом можно писать уже сейчас."
+)
+
 LLM_DOWN = (
     "⚠️ {reason}\n\nПопробуй ещё раз чуть позже. Команды /today, /week, /mail, /shop, /todo и "
     "/alarms работают и без модели."
@@ -34,6 +41,7 @@ async def process_text(
 ) -> None:
     """Передаёт реплику агенту и отправляет его ответ."""
     assert message.bot is not None
+    started = time.monotonic()
     async with deps.user_locks[user.id]:
         try:
             async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
@@ -41,7 +49,12 @@ async def process_text(
         except LLMError as exc:
             await message.answer(LLM_DOWN.format(reason=esc(exc)))
             return
-    log.info("пользователь %s: ответ готов, инструменты: %s", user.id, reply.tools_used or "—")
+    log.info(
+        "пользователь %s: ответ готов за %.1f с, инструменты: %s",
+        user.id,
+        time.monotonic() - started,
+        ", ".join(reply.tools_used) or "нет",
+    )
     await send_agent_reply(message, reply)
 
 
@@ -63,6 +76,10 @@ async def on_voice(message: Message, deps: Deps, session: AsyncSession, user: Us
     if (media.file_size or 0) > MAX_FILE_BYTES:
         await message.answer("Файл слишком большой, Telegram не даёт его скачать (больше 20 МБ).")
         return
+
+    if not deps.stt.ready:
+        # Модель скачивается один раз и может грузиться несколько минут — молчать нельзя.
+        await message.answer(STT_LOADING)
 
     with tempfile.TemporaryDirectory(prefix="voice-") as tmp:
         path = Path(tmp) / "audio"
