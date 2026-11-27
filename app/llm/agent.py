@@ -1,0 +1,153 @@
+"""Агентный цикл: LLM выбирает инструменты, код их выполняет, LLM формулирует ответ."""
+
+from __future__ import annotations
+
+import datetime as dt
+import logging
+from dataclasses import dataclass, field
+from typing import Any
+
+import openai
+from openai import AsyncOpenAI
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import User
+from app.errors import LLMError
+from app.google.gateway import GoogleGateway
+from app.llm.prompts import build_system_prompt
+from app.llm.tools.registry import Confirmation, ToolContext, ToolRegistry
+from app.services import history
+from app.services.users import now_for
+
+log = logging.getLogger(__name__)
+
+EMPTY_REPLY = "Не получилось сформулировать ответ. Попробуй переформулировать запрос."
+
+
+@dataclass
+class AgentReply:
+    text: str
+    # Подтверждения, которые бот должен показать пользователю кнопками.
+    confirmations: list[Confirmation] = field(default_factory=list)
+    tools_used: list[str] = field(default_factory=list)
+
+
+def create_llm_client(*, base_url: str, api_key: str, timeout: float) -> AsyncOpenAI:
+    """Клиент для любого OpenAI-совместимого API (по умолчанию RouterAI)."""
+    return AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=2)
+
+
+class Agent:
+    def __init__(
+        self,
+        client: AsyncOpenAI,
+        *,
+        model: str,
+        registry: ToolRegistry,
+        google: GoogleGateway,
+        max_tool_rounds: int = 6,
+        history_max_messages: int = 30,
+        history_max_age: dt.timedelta = dt.timedelta(hours=3),
+    ) -> None:
+        self._client = client
+        self._model = model
+        self._registry = registry
+        self._google = google
+        self._max_tool_rounds = max_tool_rounds
+        self._history_max_messages = history_max_messages
+        self._history_max_age = history_max_age
+
+    async def run(self, session: AsyncSession, user: User, text: str) -> AgentReply:
+        """Обрабатывает одну реплику пользователя и возвращает ответ ассистента."""
+        ctx = ToolContext(session=session, user=user, google=self._google)
+        account = await self._google.account(session, user.id)
+        system = build_system_prompt(
+            user, now_for(user), account, google_configured=self._google.configured
+        )
+        past = await history.load(
+            session,
+            user.id,
+            max_messages=self._history_max_messages,
+            max_age=self._history_max_age,
+        )
+        turn: list[dict[str, Any]] = [{"role": "user", "content": text}]
+        messages = [{"role": "system", "content": system}, *past, *turn]
+        tools = self._registry.schemas()
+        tools_used: list[str] = []
+        # Чтение истории завершено; не держим транзакцию открытой, пока отвечает LLM.
+        await session.commit()
+
+        answer: str | None = None
+        for _ in range(self._max_tool_rounds):
+            message = await self._complete(messages, tools)
+            calls = [c for c in (message.tool_calls or []) if getattr(c, "function", None)]
+            if not calls:
+                answer = message.content
+                break
+
+            assistant: dict[str, Any] = {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": call.id,
+                        "type": "function",
+                        "function": {
+                            "name": call.function.name,
+                            "arguments": call.function.arguments or "{}",
+                        },
+                    }
+                    for call in calls
+                ],
+            }
+            if message.content:
+                assistant["content"] = message.content
+            results = []
+            for call in calls:
+                tools_used.append(call.function.name)
+                output = await self._registry.execute(
+                    call.function.name, call.function.arguments, ctx
+                )
+                results.append({"role": "tool", "tool_call_id": call.id, "content": output})
+            # Изменения инструментов фиксируются сразу, чтобы блокировка записи в SQLite
+            # не висела всё время следующего запроса к LLM.
+            await session.commit()
+            for item in (assistant, *results):
+                messages.append(item)
+                turn.append(item)
+        else:
+            # Лимит шагов исчерпан: просим итог без новых вызовов инструментов.
+            log.warning("пользователь %s: исчерпан лимит вызовов инструментов", user.id)
+            message = await self._complete(messages, tools, tool_choice="none")
+            answer = message.content
+
+        answer = (answer or "").strip() or EMPTY_REPLY
+        turn.append({"role": "assistant", "content": answer})
+        await history.append(session, user.id, turn)
+        await session.commit()
+        return AgentReply(text=answer, confirmations=ctx.confirmations, tools_used=tools_used)
+
+    async def _complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        tool_choice: str = "auto",
+    ) -> Any:
+        try:
+            response = await self._client.chat.completions.create(
+                model=self._model,
+                messages=messages,  # type: ignore[arg-type]
+                tools=tools,  # type: ignore[arg-type]
+                tool_choice=tool_choice,  # type: ignore[arg-type]
+            )
+        except openai.AuthenticationError as exc:
+            raise LLMError("LLM отклонила ключ API. Проверь LLM_API_KEY.") from exc
+        except openai.APITimeoutError as exc:
+            raise LLMError("LLM не ответила вовремя.") from exc
+        except openai.APIConnectionError as exc:
+            raise LLMError("Не удалось связаться с LLM.") from exc
+        except openai.APIStatusError as exc:
+            log.error("LLM вернула ошибку %s: %s", exc.status_code, exc.message)
+            raise LLMError(f"LLM вернула ошибку {exc.status_code}.") from exc
+        if not response.choices:
+            raise LLMError("LLM вернула пустой ответ.")
+        return response.choices[0].message

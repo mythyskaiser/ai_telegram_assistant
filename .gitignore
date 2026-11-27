@@ -1,0 +1,20 @@
+# Секреты и локальные данные
+.env
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Редакторы
+.idea/
+.vscode/

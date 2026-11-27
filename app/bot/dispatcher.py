@@ -1,0 +1,76 @@
+"""Сборка диспетчера aiogram: маршруты, промежуточный слой, меню команд."""
+
+from __future__ import annotations
+
+import logging
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import BotCommand, ErrorEvent
+
+from app.bot.handlers import agenda, alarms, chat, confirm, google, lists, settings, start
+from app.bot.middlewares import ContextMiddleware
+from app.deps import Deps
+
+log = logging.getLogger(__name__)
+
+COMMANDS = [
+    BotCommand(command="today", description="Обзор сегодняшнего дня"),
+    BotCommand(command="tomorrow", description="Планы на завтра"),
+    BotCommand(command="week", description="События на неделю"),
+    BotCommand(command="mail", description="Непрочитанные письма"),
+    BotCommand(command="shop", description="Список покупок"),
+    BotCommand(command="todo", description="Список дел"),
+    BotCommand(command="alarms", description="Будильники и напоминания"),
+    BotCommand(command="notes", description="Заметки"),
+    BotCommand(command="digest", description="Сводка прямо сейчас"),
+    BotCommand(command="settings", description="Настройки"),
+    BotCommand(command="connect", description="Подключить Google"),
+    BotCommand(command="help", description="Что я умею"),
+]
+
+# Ассистент работает с личными данными, поэтому отвечает только в личных чатах.
+# Порядок важен: команды и служебные обработчики идут раньше разбора свободного текста.
+_private = Router(name="private")
+_private.message.filter(F.chat.type == "private")
+_private.include_routers(
+    start.router,
+    agenda.router,
+    lists.router,
+    alarms.router,
+    google.router,
+    settings.router,
+    confirm.router,
+    chat.router,
+)
+
+
+def build_dispatcher(deps: Deps) -> Dispatcher:
+    dispatcher = Dispatcher()
+    dispatcher.update.outer_middleware(ContextMiddleware(deps))
+    dispatcher.include_router(_private)
+    dispatcher.errors.register(on_error)
+    return dispatcher
+
+
+async def on_error(event: ErrorEvent, bot: Bot) -> bool:
+    """Неожиданная ошибка в обработчике: пишем в журнал и честно говорим пользователю."""
+    log.error("ошибка при обработке обновления", exc_info=event.exception)
+    update = event.update
+    chat_id = None
+    if update.message is not None:
+        chat_id = update.message.chat.id
+    elif update.callback_query is not None:
+        chat_id = update.callback_query.from_user.id
+    if chat_id is not None:
+        try:
+            await bot.send_message(
+                chat_id, "😔 Что-то пошло не так. Я записал ошибку — попробуй ещё раз."
+            )
+        except TelegramAPIError:
+            log.warning("не удалось сообщить пользователю об ошибке")
+    return True
+
+
+async def set_bot_commands(bot: Bot) -> None:
+    await bot.set_my_commands(COMMANDS)

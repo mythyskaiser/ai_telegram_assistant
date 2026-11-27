@@ -1,0 +1,186 @@
+"""Реестр инструментов LLM.
+
+Инструмент — асинхронная функция `(ctx, args)`, где `args` — модель pydantic. Из модели
+строится JSON-схема для LLM, по ней же проверяются аргументы, которые прислала модель.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any, get_type_hints
+from zoneinfo import ZoneInfo
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import User
+from app.errors import AssistantError
+from app.google.gateway import GoogleGateway
+from app.services.users import now_for, tz_of
+
+log = logging.getLogger(__name__)
+
+
+class ToolArgs(BaseModel):
+    """Базовый класс аргументов: лишние поля от модели отклоняются."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class NoArgs(ToolArgs):
+    pass
+
+
+@dataclass(frozen=True)
+class Confirmation:
+    """Запрос подтверждения, который бот покажет пользователю кнопками."""
+
+    action_id: str
+    text: str
+
+
+@dataclass
+class ToolContext:
+    """Всё, что нужно инструменту для работы от имени пользователя."""
+
+    session: AsyncSession
+    user: User
+    google: GoogleGateway
+    confirmations: list[Confirmation] = field(default_factory=list)
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return tz_of(self.user)
+
+    @property
+    def now(self) -> dt.datetime:
+        return now_for(self.user)
+
+
+ToolHandler = Callable[[ToolContext, Any], Awaitable[dict[str, Any]]]
+
+
+@dataclass(frozen=True)
+class Tool:
+    name: str
+    description: str
+    args_model: type[ToolArgs]
+    handler: ToolHandler
+
+    def schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": simplify_schema(self.args_model.model_json_schema()),
+            },
+        }
+
+
+class ToolRegistry:
+    def __init__(self) -> None:
+        self._tools: dict[str, Tool] = {}
+
+    def tool(self, name: str, description: str) -> Callable[[ToolHandler], ToolHandler]:
+        """Декоратор регистрации. Модель аргументов берётся из аннотации параметра `args`."""
+
+        def decorator(handler: ToolHandler) -> ToolHandler:
+            args_model = get_type_hints(handler).get("args", NoArgs)
+            if name in self._tools:
+                raise ValueError(f"инструмент {name} уже зарегистрирован")
+            self._tools[name] = Tool(name, " ".join(description.split()), args_model, handler)
+            return handler
+
+        return decorator
+
+    @property
+    def names(self) -> list[str]:
+        return list(self._tools)
+
+    def schemas(self) -> list[dict[str, Any]]:
+        return [tool.schema() for tool in self._tools.values()]
+
+    async def execute(self, name: str, raw_arguments: str | None, ctx: ToolContext) -> str:
+        """Выполняет инструмент и возвращает JSON-строку для LLM.
+
+        Ошибки не пробрасываются, а возвращаются в поле `error`: модель сама объяснит
+        пользователю, что случилось, или исправит аргументы и повторит вызов.
+        """
+        tool = self._tools.get(name)
+        if tool is None:
+            return _dump({"error": f"неизвестный инструмент: {name}"})
+        try:
+            args = tool.args_model.model_validate(json.loads(raw_arguments or "{}"))
+        except (ValidationError, ValueError) as exc:
+            return _dump({"error": f"некорректные аргументы: {_validation_text(exc)}"})
+
+        started = time.monotonic()
+        try:
+            result = await tool.handler(ctx, args)
+        except AssistantError as exc:
+            log.info("инструмент %s: %s", name, exc)
+            return _dump({"error": str(exc)})
+        except Exception:
+            log.exception("инструмент %s завершился с ошибкой", name)
+            return _dump({"error": "внутренняя ошибка при выполнении инструмента"})
+        log.info("инструмент %s выполнен за %.2f с", name, time.monotonic() - started)
+        return _dump(result)
+
+
+def _dump(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _validation_text(exc: Exception) -> str:
+    if isinstance(exc, ValidationError):
+        return "; ".join(
+            f"{'.'.join(str(p) for p in e['loc']) or 'аргументы'}: {e['msg']}" for e in exc.errors()
+        )
+    return str(exc)
+
+
+def simplify_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Приводит схему pydantic к компактному виду, который понимают все провайдеры.
+
+    Подставляет `$ref` на место, убирает служебные `title` и превращает
+    `anyOf: [X, null]` у необязательных полей просто в `X`.
+    """
+    defs = schema.get("$defs", {})
+
+    def walk(node: Any, *, is_property_map: bool = False) -> Any:
+        if isinstance(node, list):
+            return [walk(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        if is_property_map:
+            # Здесь ключи — имена полей, а не ключевые слова схемы.
+            return {name: walk(sub) for name, sub in node.items()}
+        if "$ref" in node:
+            target = defs[node["$ref"].rsplit("/", 1)[-1]]
+            return walk({**target, **{k: v for k, v in node.items() if k != "$ref"}})
+        variants = node.get("anyOf")
+        if isinstance(variants, list):
+            non_null = [v for v in variants if v != {"type": "null"}]
+            if len(non_null) == 1 and len(non_null) < len(variants):
+                rest = {k: v for k, v in node.items() if k not in ("anyOf", "default")}
+                return walk({**non_null[0], **rest})
+        result: dict[str, Any] = {}
+        for key, value in node.items():
+            if key in ("title", "$defs"):
+                continue
+            if key == "default" and value is None:
+                continue
+            if key == "format" and value == "date-time":
+                # Время передаётся местным, без смещения. Формат date-time подталкивает
+                # модель дописывать «Z», и время уезжает на разницу с UTC.
+                continue
+            result[key] = walk(value, is_property_map=key == "properties")
+        return result
+
+    return walk(schema)

@@ -1,0 +1,200 @@
+"""Оформление сообщений бота в HTML-разметке Telegram."""
+
+from __future__ import annotations
+
+import datetime as dt
+import html
+import re
+from collections.abc import Sequence
+from zoneinfo import ZoneInfo
+
+from app.db.models import Note, Reminder, ShoppingItem
+from app.google.calendar import CALENDAR_EMOJI, CalendarEvent
+from app.google.gmail import EmailMeta
+from app.services.lists import Item, ListKind
+from app.services.reminders import REPEAT_LABELS
+from app.timeutils import fmt_date, fmt_datetime_relative, fmt_day_relative, fmt_time
+
+TELEGRAM_LIMIT = 4096
+
+LIST_TITLES: dict[str, str] = {"shopping": "🛒 Список покупок", "todo": "✅ Список дел"}
+LIST_EMPTY: dict[str, str] = {
+    "shopping": "Список покупок пуст. Напиши, например: «добавь молоко и хлеб».",
+    "todo": "Список дел пуст. Напиши, например: «добавь дело — позвонить в банк».",
+}
+
+_BOLD_RE = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
+_CODE_RE = re.compile(r"`([^`\n]+)`")
+_HEADING_RE = re.compile(r"^#{1,6}\s+(.+)$", re.MULTILINE)
+_BULLET_RE = re.compile(r"^(\s*)[-*]\s+", re.MULTILINE)
+
+
+def esc(value: object) -> str:
+    return html.escape(str(value), quote=False)
+
+
+def render_llm_text(text: str) -> str:
+    """Превращает ответ модели в безопасный HTML.
+
+    Модель просят писать простым текстом, но Markdown иногда проскакивает. Жирный шрифт,
+    код, заголовки и маркеры списков приводятся к виду, который Telegram покажет аккуратно.
+    """
+    text = esc(text.strip())
+    text = _HEADING_RE.sub(r"<b>\1</b>", text)
+    text = _BOLD_RE.sub(r"<b>\1</b>", text)
+    text = _CODE_RE.sub(r"<code>\1</code>", text)
+    return _BULLET_RE.sub(r"\1• ", text)
+
+
+def split_message(text: str, limit: int = TELEGRAM_LIMIT - 96) -> list[str]:
+    """Делит длинный текст на части по границам строк."""
+    parts: list[str] = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        parts.append(text[:cut])
+        text = text[cut:].lstrip("\n")
+    if text:
+        parts.append(text)
+    return parts
+
+
+# --- календарь ---
+
+
+def event_line(event: CalendarEvent, *, now: dt.datetime | None = None) -> str:
+    """Строка события с явной пометкой календаря: «💼 10:00–11:00 Созвон (рабочий)»."""
+    emoji = CALENDAR_EMOJI.get(event.calendar, "📅")
+    if event.all_day:
+        when = "весь день"
+        if event.last_day != event.start.date():
+            when += f" (до {event.last_day.strftime('%d.%m')})"
+    else:
+        when = f"{fmt_time(event.start)}–{fmt_time(event.end)}"
+        if event.end.date() != event.start.date():
+            when += f" ({event.end.strftime('%d.%m')})"
+    line = f"{when} {esc(event.title)}"
+    if now is not None and not event.all_day and event.end <= now:
+        line = f"<s>{line}</s>"
+    line = f"{emoji} {line} <i>({event.calendar_title})</i>"
+    if event.location:
+        line += f"\n      📍 {esc(event.location)}"
+    return line
+
+
+def format_events(events: Sequence[CalendarEvent], *, now: dt.datetime | None = None) -> str:
+    if not events:
+        return "Событий нет."
+    return "\n".join(event_line(e, now=now) for e in events)
+
+
+def format_events_by_day(
+    events: Sequence[CalendarEvent], first_day: dt.date, days: int, today: dt.date
+) -> str:
+    """События, сгруппированные по дням. Событие, начавшееся раньше, показывается в первом дне."""
+    by_day: dict[dt.date, list[CalendarEvent]] = {}
+    for event in events:
+        by_day.setdefault(max(event.start.date(), first_day), []).append(event)
+    blocks = []
+    for offset in range(days):
+        day = first_day + dt.timedelta(days=offset)
+        day_events = by_day.get(day)
+        if not day_events:
+            continue
+        label = fmt_day_relative(day, today)
+        header = fmt_date(day) if label in ("сегодня", "завтра") else label
+        prefix = f"{label}, " if label in ("сегодня", "завтра") else ""
+        blocks.append(f"<b>{esc((prefix + header).capitalize())}</b>\n{format_events(day_events)}")
+    return "\n\n".join(blocks) if blocks else "Событий нет."
+
+
+# --- почта ---
+
+
+def format_emails(emails: Sequence[EmailMeta], total_unread: int, now: dt.datetime) -> str:
+    if not emails:
+        return "📬 Непрочитанных писем нет."
+    header = f"📬 <b>Непрочитанных писем: {total_unread}</b>"
+    if total_unread > len(emails):
+        header += f" · последние {len(emails)}:"
+    blocks = [header]
+    for index, email in enumerate(emails, start=1):
+        mark = " ❗" if email.important else ""
+        block = (
+            f"{index}. <b>{esc(email.sender)}</b>{mark}\n"
+            f"{esc(email.subject)}\n"
+            f"<i>{fmt_datetime_relative(email.date, now)}</i>"
+        )
+        if email.snippet:
+            block += f" · {esc(email.snippet)}"
+        blocks.append(block)
+    return "\n\n".join(blocks)
+
+
+# --- списки ---
+
+
+def item_label(item: Item) -> str:
+    """Название позиции с количеством или сроком — простой текст, например для кнопки."""
+    label = item.title
+    if isinstance(item, ShoppingItem):
+        if item.quantity:
+            label += f" — {item.quantity}"
+    elif item.due_date:
+        label += f" (до {item.due_date.strftime('%d.%m')})"
+    return label
+
+
+def format_list(kind: ListKind, items: Sequence[Item], today: dt.date) -> str:
+    if not items:
+        return f"<b>{LIST_TITLES[kind]}</b>\n\n{LIST_EMPTY[kind]}"
+    lines = [f"<b>{LIST_TITLES[kind]}</b>", ""]
+    for item in items:
+        label = esc(item_label(item))
+        if item.is_done:
+            lines.append(f"✅ <s>{label}</s>")
+            continue
+        overdue = (
+            not isinstance(item, ShoppingItem)
+            and item.due_date is not None
+            and item.due_date < today
+        )
+        lines.append(f"▫️ {label}" + (" ⚠️ просрочено" if overdue else ""))
+    open_count = sum(1 for i in items if not i.is_done)
+    lines += ["", f"<i>Осталось: {open_count}. Нажми на позицию, чтобы отметить.</i>"]
+    return "\n".join(lines)
+
+
+# --- будильники и заметки ---
+
+
+def alarm_line(alarm: Reminder, tz: ZoneInfo, now: dt.datetime) -> str:
+    """Простой текст: «завтра в 07:00 — Подъём (каждый день)»."""
+    line = f"{fmt_datetime_relative(alarm.fire_at.astimezone(tz), now)} — {alarm.text}"
+    if alarm.repeat != "none":
+        line += f" ({REPEAT_LABELS.get(alarm.repeat, alarm.repeat)})"
+    return line
+
+
+def format_alarms(alarms: Sequence[Reminder], tz: ZoneInfo, now: dt.datetime) -> str:
+    if not alarms:
+        return (
+            "⏰ Активных будильников нет.\n\n"
+            "Напиши, например: «поставь будильник на 7:00» или «напомни через час позвонить маме»."
+        )
+    lines = ["⏰ <b>Будильники и напоминания</b>", ""]
+    lines += [f"• {esc(alarm_line(a, tz, now))}" for a in alarms]
+    lines += ["", "<i>Нажми на кнопку, чтобы отменить.</i>"]
+    return "\n".join(lines)
+
+
+def format_notes(notes: Sequence[Note], tz: ZoneInfo) -> str:
+    if not notes:
+        return "🗒 Заметок пока нет.\n\nНапиши, например: «запомни, что код от домофона — 1234»."
+    lines = ["🗒 <b>Заметки</b>", ""]
+    for note in notes:
+        saved = note.created_at.astimezone(tz).strftime("%d.%m")
+        lines.append(f"• {esc(note.text)} <i>({saved})</i>")
+    lines += ["", "<i>Спросить можно своими словами: «какой код от домофона?»</i>"]
+    return "\n".join(lines)

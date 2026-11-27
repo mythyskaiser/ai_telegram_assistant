@@ -1,0 +1,78 @@
+"""Настройки приложения: читаются из переменных окружения и файла .env."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import Annotated, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    # --- Telegram ---
+    bot_token: SecretStr
+    # Пустой список — бот открыт для всех. Иначе отвечает только перечисленным Telegram ID.
+    allowed_user_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
+
+    # --- LLM (любой OpenAI-совместимый API; по умолчанию RouterAI) ---
+    llm_base_url: str = "https://routerai.ru/api/v1"
+    llm_api_key: SecretStr
+    llm_model: str = "openai/gpt-6-luna-pro"
+    llm_timeout: float = 90.0
+    llm_max_tool_rounds: int = 6
+    history_max_messages: int = 30
+    history_max_age_minutes: int = 180
+
+    # --- Google (календари и Gmail). Без client_id интеграция выключена. ---
+    google_client_id: str = ""
+    google_client_secret: SecretStr = SecretStr("")
+    oauth_redirect_uri: str = "http://localhost:8080/oauth/google/callback"
+    web_host: str = "0.0.0.0"
+    web_port: int = 8080
+
+    # Ключ Fernet для шифрования OAuth-токенов в БД.
+    token_encryption_key: SecretStr
+
+    # --- Данные ---
+    database_url: str = "sqlite+aiosqlite:///data/assistant.db"
+    default_timezone: str = "Asia/Tokyo"
+
+    # --- Распознавание речи ---
+    stt_backend: Literal["faster_whisper", "none"] = "faster_whisper"
+    stt_model: str = "large-v3-turbo"
+    stt_device: str = "cpu"
+    stt_compute_type: str = "int8"
+    # Язык речи: код ("ru", "en", "ja") или "auto" для автоопределения.
+    stt_language: str = "ru"
+    stt_max_duration_seconds: int = 600
+
+    log_level: str = "INFO"
+
+    @field_validator("allowed_user_ids", mode="before")
+    @classmethod
+    def _split_ids(cls, value: object) -> object:
+        if isinstance(value, str):
+            return [int(part) for part in value.replace(";", ",").split(",") if part.strip()]
+        return value
+
+    @field_validator("default_timezone")
+    @classmethod
+    def _check_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"неизвестный часовой пояс: {value}") from exc
+        return value
+
+    @property
+    def google_configured(self) -> bool:
+        return bool(self.google_client_id and self.google_client_secret.get_secret_value())
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()  # type: ignore[call-arg]

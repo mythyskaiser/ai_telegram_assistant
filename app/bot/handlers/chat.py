@@ -1,0 +1,99 @@
+"""Свободное общение: текст и голос уходят в LLM-ядро."""
+
+from __future__ import annotations
+
+import logging
+import tempfile
+from pathlib import Path
+
+from aiogram import F, Router
+from aiogram.types import Message
+from aiogram.utils.chat_action import ChatActionSender
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.bot.formatting import esc
+from app.bot.sending import send_agent_reply
+from app.db.models import User
+from app.deps import Deps
+from app.errors import LLMError
+
+log = logging.getLogger(__name__)
+router = Router(name="chat")
+
+# Ограничение Bot API на скачивание файлов.
+MAX_FILE_BYTES = 20 * 1024 * 1024
+
+LLM_DOWN = (
+    "⚠️ {reason}\n\nПопробуй ещё раз чуть позже. Команды /today, /week, /mail, /shop, /todo и "
+    "/alarms работают и без модели."
+)
+
+
+async def process_text(
+    message: Message, text: str, deps: Deps, session: AsyncSession, user: User
+) -> None:
+    """Передаёт реплику агенту и отправляет его ответ."""
+    assert message.bot is not None
+    async with deps.user_locks[user.id]:
+        try:
+            async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
+                reply = await deps.agent.run(session, user, text)
+        except LLMError as exc:
+            await message.answer(LLM_DOWN.format(reason=esc(exc)))
+            return
+    log.info("пользователь %s: ответ готов, инструменты: %s", user.id, reply.tools_used or "—")
+    await send_agent_reply(message, reply)
+
+
+@router.message(F.voice | F.video_note | F.audio)
+async def on_voice(message: Message, deps: Deps, session: AsyncSession, user: User) -> None:
+    """Голосовое, «кружочек» или аудиофайл: распознаём речь и обрабатываем как текст."""
+    assert message.bot is not None
+    media = message.voice or message.video_note or message.audio
+    assert media is not None
+    if deps.stt is None:
+        await message.answer("Распознавание речи на этом сервере выключено. Напиши текстом 🙏")
+        return
+    limit = deps.settings.stt_max_duration_seconds
+    if (media.duration or 0) > limit:
+        await message.answer(
+            f"Запись длиннее {limit // 60} мин — такую не возьму. Скажи покороче или напиши."
+        )
+        return
+    if (media.file_size or 0) > MAX_FILE_BYTES:
+        await message.answer("Файл слишком большой, Telegram не даёт его скачать (больше 20 МБ).")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="voice-") as tmp:
+        path = Path(tmp) / "audio"
+        async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
+            await message.bot.download(media, destination=path)
+            try:
+                text = await deps.stt.transcribe(path)
+            except Exception:
+                log.exception("не удалось распознать голосовое сообщение")
+                await message.answer("Не получилось распознать запись. Попробуй ещё раз.")
+                return
+    if not text:
+        await message.answer("Не расслышал речь в записи. Попробуй ещё раз или напиши текстом.")
+        return
+    await message.reply(f"🎙 <i>{esc(text)}</i>")
+    await process_text(message, text, deps, session, user)
+
+
+@router.message(F.text.startswith("/"))
+async def on_unknown_command(message: Message) -> None:
+    await message.answer("Такой команды я не знаю. Список команд — /help.")
+
+
+@router.message(F.text)
+async def on_text(message: Message, deps: Deps, session: AsyncSession, user: User) -> None:
+    assert message.text is not None
+    await process_text(message, message.text, deps, session, user)
+
+
+@router.message()
+async def on_other(message: Message) -> None:
+    await message.answer(
+        "Я понимаю текст и голосовые сообщения. Картинки, файлы и стикеры пока не умею."
+    )
