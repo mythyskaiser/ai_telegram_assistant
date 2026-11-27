@@ -25,7 +25,8 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://routerai.ru/api/v1"
     llm_api_key: SecretStr
     llm_model: str = "openai/gpt-6-luna-pro"
-    llm_timeout: float = 90.0
+    # Предел ожидания одного ответа модели в секундах; после него запрос повторяется один раз.
+    llm_timeout: float = 45.0
     llm_max_tool_rounds: int = 6
     history_max_messages: int = 30
     history_max_age_minutes: int = 180

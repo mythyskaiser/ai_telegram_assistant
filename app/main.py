@@ -54,6 +54,7 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         registry=registry,
         google=google,
         max_tool_rounds=settings.llm_max_tool_rounds,
+        request_timeout=settings.llm_timeout,
         history_max_messages=settings.history_max_messages,
         history_max_age=dt.timedelta(minutes=settings.history_max_age_minutes),
     )

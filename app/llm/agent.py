@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import logging
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ from app.services.users import now_for
 log = logging.getLogger(__name__)
 
 EMPTY_REPLY = "Не получилось сформулировать ответ. Попробуй переформулировать запрос."
+LLM_ATTEMPTS = 2
 
 
 @dataclass
@@ -34,7 +36,7 @@ class AgentReply:
 
 def create_llm_client(*, base_url: str, api_key: str, timeout: float) -> AsyncOpenAI:
     """Клиент для любого OpenAI-совместимого API (по умолчанию RouterAI)."""
-    return AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=2)
+    return AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=1)
 
 
 class Agent:
@@ -46,6 +48,7 @@ class Agent:
         registry: ToolRegistry,
         google: GoogleGateway,
         max_tool_rounds: int = 6,
+        request_timeout: float = 45.0,
         history_max_messages: int = 30,
         history_max_age: dt.timedelta = dt.timedelta(hours=3),
     ) -> None:
@@ -54,6 +57,7 @@ class Agent:
         self._registry = registry
         self._google = google
         self._max_tool_rounds = max_tool_rounds
+        self._request_timeout = request_timeout
         self._history_max_messages = history_max_messages
         self._history_max_age = history_max_age
 
@@ -132,22 +136,37 @@ class Agent:
         tools: list[dict[str, Any]],
         tool_choice: str = "auto",
     ) -> Any:
-        try:
-            response = await self._client.chat.completions.create(
-                model=self._model,
-                messages=messages,  # type: ignore[arg-type]
-                tools=tools,  # type: ignore[arg-type]
-                tool_choice=tool_choice,  # type: ignore[arg-type]
-            )
-        except openai.AuthenticationError as exc:
-            raise LLMError("LLM отклонила ключ API. Проверь LLM_API_KEY.") from exc
-        except openai.APITimeoutError as exc:
-            raise LLMError("LLM не ответила вовремя.") from exc
-        except openai.APIConnectionError as exc:
-            raise LLMError("Не удалось связаться с LLM.") from exc
-        except openai.APIStatusError as exc:
-            log.error("LLM вернула ошибку %s: %s", exc.status_code, exc.message)
-            raise LLMError(f"LLM вернула ошибку {exc.status_code}.") from exc
-        if not response.choices:
-            raise LLMError("LLM вернула пустой ответ.")
-        return response.choices[0].message
+        """Один запрос к модели с жёстким пределом ожидания и одним повтором.
+
+        Таймаут HTTP-клиента ограничивает паузу между порциями данных, а не весь запрос,
+        поэтому зависшее соединение могло бы держать пользователя минутами. Здесь попытка
+        обрывается целиком, а повтор идёт уже по новому соединению.
+        """
+        for attempt in range(1, LLM_ATTEMPTS + 1):
+            try:
+                async with asyncio.timeout(self._request_timeout):
+                    response = await self._client.chat.completions.create(
+                        model=self._model,
+                        messages=messages,  # type: ignore[arg-type]
+                        tools=tools,  # type: ignore[arg-type]
+                        tool_choice=tool_choice,  # type: ignore[arg-type]
+                    )
+            except (TimeoutError, openai.APITimeoutError) as exc:
+                log.warning(
+                    "LLM не ответила за %.0f с (попытка %d из %d)",
+                    self._request_timeout, attempt, LLM_ATTEMPTS,
+                )  # fmt: skip
+                if attempt == LLM_ATTEMPTS:
+                    raise LLMError("LLM не ответила вовремя.") from exc
+                continue
+            except openai.AuthenticationError as exc:
+                raise LLMError("LLM отклонила ключ API. Проверь LLM_API_KEY.") from exc
+            except openai.APIConnectionError as exc:
+                raise LLMError("Не удалось связаться с LLM.") from exc
+            except openai.APIStatusError as exc:
+                log.error("LLM вернула ошибку %s: %s", exc.status_code, exc.message)
+                raise LLMError(f"LLM вернула ошибку {exc.status_code}.") from exc
+            if not response.choices:
+                raise LLMError("LLM вернула пустой ответ.")
+            return response.choices[0].message
+        raise LLMError("LLM не ответила вовремя.")  # недостижимо, нужно для проверки типов

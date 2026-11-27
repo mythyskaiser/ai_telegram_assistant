@@ -44,6 +44,24 @@ def test_tool_schemas_are_plain_json_schema() -> None:
     params = create["function"]["parameters"]
     assert params["required"] == ["calendar", "title", "start"]
     assert params["properties"]["calendar"]["enum"] == ["work", "family"]
+    # Необязательные поля допускают null, иначе строгие модели выдумывают значение.
+    assert params["properties"]["location"]["type"] == ["string", "null"]
+    update = next(s for s in schemas if s["function"]["name"] == "update_calendar_event")
+    move_to = update["function"]["parameters"]["properties"]["move_to_calendar"]
+    assert move_to["enum"] == ["work", "family", None]
+
+
+async def test_blank_strings_from_model_mean_no_value(deps: Deps, user: User, llm: FakeLLM) -> None:
+    llm.call(
+        ("add_to_shopping_list", {"items": [{"title": "молоко", "quantity": ""}]}),
+        ("add_todo", {"items": [{"title": "оплатить интернет", "due_date": ""}]}),
+        ("add_todo", {"items": [{"title": "", "due_date": None}]}),
+    ).say("Готово")
+    await ask(deps, user, "добавь молоко и дело оплатить интернет")
+    shopping, todo, empty_title = llm.tool_results()
+    assert "quantity" not in shopping["added"][0]
+    assert "due_date" not in todo["added"][0]
+    assert "некорректные аргументы" in empty_title["error"]
 
 
 async def test_tool_call_then_answer(deps: Deps, user: User, llm: FakeLLM) -> None:
@@ -117,11 +135,28 @@ async def test_tool_round_limit_forces_final_answer(deps: Deps, user: User, llm:
 
 
 async def test_llm_failure_becomes_readable_error(deps: Deps, user: User, llm: FakeLLM) -> None:
-    llm.fail(openai.APITimeoutError(httpx.Request("POST", "https://llm.test/chat/completions")))
+    request = httpx.Request("POST", "https://llm.test/chat/completions")
+    llm.fail(openai.APITimeoutError(request)).fail(openai.APITimeoutError(request))
     with pytest.raises(LLMError, match="не ответила"):
+        await ask(deps, user, "привет")
+    assert len(llm.requests) == 2  # после таймаута была вторая попытка
+
+    llm.fail(openai.APIConnectionError(request=request))
+    with pytest.raises(LLMError, match="связаться"):
         await ask(deps, user, "привет")
     async with deps.db.session() as session:
         assert (await session.scalars(select(ChatMessage))).all() == []
+
+
+async def test_hung_request_is_cut_off_and_retried(deps: Deps, user: User, llm: FakeLLM) -> None:
+    deps.agent._request_timeout = 0.05
+    llm.hang().say("Ответил со второй попытки")
+    reply = await ask(deps, user, "привет")
+    assert reply.text == "Ответил со второй попытки" and len(llm.requests) == 2
+
+    llm.hang().hang()
+    with pytest.raises(LLMError, match="не ответила"):
+        await ask(deps, user, "привет")
 
 
 # --- инструменты ---

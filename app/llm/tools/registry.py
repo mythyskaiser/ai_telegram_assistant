@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, get_type_hints
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import User
@@ -30,6 +30,16 @@ class ToolArgs(BaseModel):
     """Базовый класс аргументов: лишние поля от модели отклоняются."""
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _blank_is_missing(cls, data: Any) -> Any:
+        """Модели, обязанные заполнить каждое поле, шлют «» там, где сказать нечего."""
+        if isinstance(data, dict):
+            return {
+                k: (None if isinstance(v, str) and not v.strip() else v) for k, v in data.items()
+            }
+        return data
 
 
 class NoArgs(ToolArgs):
@@ -148,8 +158,10 @@ def _validation_text(exc: Exception) -> str:
 def simplify_schema(schema: dict[str, Any]) -> dict[str, Any]:
     """Приводит схему pydantic к компактному виду, который понимают все провайдеры.
 
-    Подставляет `$ref` на место, убирает служебные `title` и превращает
-    `anyOf: [X, null]` у необязательных полей просто в `X`.
+    Подставляет `$ref` на место, убирает служебные `title`, а `anyOf: [X, null]` у
+    необязательных полей сворачивает в `X` с типом `[..., "null"]`. Допустимость null важна:
+    модели в строгом режиме заполняют каждое поле, и без неё им пришлось бы выдумывать
+    значение — например, срок дела, которого пользователь не называл.
     """
     defs = schema.get("$defs", {})
 
@@ -169,7 +181,7 @@ def simplify_schema(schema: dict[str, Any]) -> dict[str, Any]:
             non_null = [v for v in variants if v != {"type": "null"}]
             if len(non_null) == 1 and len(non_null) < len(variants):
                 rest = {k: v for k, v in node.items() if k not in ("anyOf", "default")}
-                return walk({**non_null[0], **rest})
+                return _nullable(walk({**non_null[0], **rest}))
         result: dict[str, Any] = {}
         for key, value in node.items():
             if key in ("title", "$defs"):
@@ -184,3 +196,12 @@ def simplify_schema(schema: dict[str, Any]) -> dict[str, Any]:
         return result
 
     return walk(schema)
+
+
+def _nullable(node: dict[str, Any]) -> dict[str, Any]:
+    kind = node.get("type")
+    if isinstance(kind, str):
+        node = {**node, "type": [kind, "null"]}
+        if "enum" in node:
+            node["enum"] = [*node["enum"], None]
+    return node

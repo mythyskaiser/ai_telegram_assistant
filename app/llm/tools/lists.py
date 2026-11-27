@@ -144,7 +144,9 @@ async def remove_from_shopping_list(ctx: ToolContext, args: RemoveArgs) -> dict[
 class TodoEntry(ToolArgs):
     title: str = Field(min_length=1, max_length=200, description="Что нужно сделать.")
     due_date: dt.date | None = Field(
-        default=None, description="Срок в формате ГГГГ-ММ-ДД, если пользователь его назвал."
+        default=None,
+        description="Срок в формате ГГГГ-ММ-ДД. Передавай, только если пользователь сам назвал "
+        "срок («до пятницы», «к 5 декабря»). Если срок не назван — не указывай и не придумывай.",
     )
 
 

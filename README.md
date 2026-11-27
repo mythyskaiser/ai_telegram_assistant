@@ -178,6 +178,7 @@ LLM недоступна.
 | `LLM_BASE_URL` | `https://routerai.ru/api/v1` | Адрес OpenAI-совместимого API |
 | `LLM_API_KEY` | — | Ключ API |
 | `LLM_MODEL` | `openai/gpt-6-luna-pro` | Модель |
+| `LLM_TIMEOUT` | `45` | Предел ожидания ответа модели в секундах; после него запрос повторяется один раз |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | пусто | OAuth-клиент Google |
 | `OAUTH_REDIRECT_URI` | `http://localhost:8080/oauth/google/callback` | Адрес возврата после входа |
 | `WEB_PORT` | `8080` | Порт веб-сервера OAuth |
@@ -211,6 +212,11 @@ pytest
 ```bash
 python -m scripts.check_llm
 ```
+
+На 27 ноября 2026 года через RouterAI обе модели проходили все 14 сценариев. Запрос с одним
+инструментом занимал 7–14 секунд у `openai/gpt-6-luna-pro` и 4–7 секунд у
+`openai/gpt-6-luna`: «pro» дольше рассуждает и тратит примерно в 2,5 раза больше входных
+токенов. Если важнее скорость ответа, поставь `LLM_MODEL=openai/gpt-6-luna`.
 
 Проверка распознавания речи на своей записи:
 

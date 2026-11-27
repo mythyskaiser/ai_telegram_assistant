@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import datetime as dt
 import itertools
@@ -145,6 +146,9 @@ class UpdateFactory:
 # --- LLM ---
 
 
+HANG = object()
+
+
 class FakeLLM:
     """Подменяет клиента OpenAI: отвечает по заранее заданному сценарию."""
 
@@ -166,12 +170,19 @@ class FakeLLM:
         self.script.append(error)
         return self
 
+    def hang(self) -> FakeLLM:
+        """Запрос, на который модель не отвечает."""
+        self.script.append(HANG)
+        return self
+
     async def _create(self, **kwargs: Any) -> Any:
         self.requests.append(copy.deepcopy(kwargs))
         assert self.script, "сценарий LLM исчерпан: модель вызвали больше раз, чем ожидалось"
         step = self.script.pop(0)
         if isinstance(step, Exception):
             raise step
+        if step is HANG:
+            await asyncio.sleep(3600)
         if isinstance(step, list):
             tool_calls = [
                 SimpleNamespace(

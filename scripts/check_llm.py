@@ -46,7 +46,7 @@ class LLMSettings(BaseSettings):
     llm_base_url: str = "https://routerai.ru/api/v1"
     llm_api_key: SecretStr
     llm_model: str = "openai/gpt-6-luna-pro"
-    llm_timeout: float = 90.0
+    llm_timeout: float = 45.0
 
 
 @dataclass
@@ -143,7 +143,11 @@ async def check_bread_done(world: World) -> str | None:
 async def check_todo(world: World) -> str | None:
     async with world.db.session() as session:
         items = await lists.get_items(session, USER_ID, "todo")
-    return None if any("интернет" in i.title.lower() for i in items) else "дело не добавлено"
+    matching = [i for i in items if "интернет" in i.title.lower()]
+    if not matching:
+        return "дело не добавлено"
+    due = matching[0].due_date  # type: ignore[union-attr]
+    return None if due is None else f"модель придумала срок {due}, которого пользователь не называл"
 
 
 async def _alarms(world: World) -> list[dt.datetime]:
@@ -271,6 +275,7 @@ async def run() -> int:
                 model=settings.llm_model,
                 registry=registry,
                 google=GoogleGateway(oauth, http),
+                request_timeout=settings.llm_timeout,
             )
             async with db.session() as session:
                 session.add(
@@ -284,6 +289,7 @@ async def run() -> int:
                         family_calendar_name="Семья",
                     )
                 )
+                await session.flush()  # пользователь должен появиться раньше ссылки на него
                 session.add(
                     GoogleAccount(
                         user_id=USER_ID,
