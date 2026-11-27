@@ -27,7 +27,8 @@ from app.services import lists, reminders
 from app.services.users import now_for
 from app.timeutils import get_tz, utcnow
 from app.web.oauth_server import create_app
-from tests.conftest import USER_ID, FakeGoogle, FakeLLM, FakeTelegram, UpdateFactory
+from tests.conftest import USER_ID, FakeLLM, FakeTelegram, UpdateFactory
+from tests.fake_google import FakeGoogle
 
 TOKYO = get_tz("Asia/Tokyo")
 

@@ -10,6 +10,8 @@ dependencies = [
     "aiohttp>=3.10,<4",
     "aiosqlite>=0.21",
     "apscheduler>=3.11,<4",
+    # faster-whisper 1.x вызывает av.open() с аргументом, который убрали в PyAV 19.
+    "av>=12,<19",
     "cryptography>=44",
     "faster-whisper>=1.1,<2",
     "httpx>=0.28,<1",

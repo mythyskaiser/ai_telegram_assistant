@@ -1,0 +1,14 @@
+services:
+  bot:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      # Адрес возврата после входа в Google (OAUTH_REDIRECT_URI).
+      - "8080:8080"
+    volumes:
+      # База данных и скачанная модель распознавания речи.
+      - bot-data:/app/data
+
+volumes:
+  bot-data:

@@ -17,7 +17,8 @@ from app.llm.tools import registry
 from app.services import lists, notes
 from app.services.users import now_for
 from app.timeutils import UTC, get_tz
-from tests.conftest import FakeGoogle, FakeLLM
+from tests.conftest import FakeLLM
+from tests.fake_google import FakeGoogle
 
 TOKYO = get_tz("Asia/Tokyo")
 

@@ -15,7 +15,8 @@ from app.scheduler import jobs
 from app.services import history, lists, reminders
 from app.services.users import now_for
 from app.timeutils import utcnow
-from tests.conftest import USER_ID, FakeGoogle, FakeTelegram
+from tests.conftest import USER_ID, FakeTelegram
+from tests.fake_google import FakeGoogle
 
 
 async def all_reminders(deps: Deps) -> list[Reminder]:

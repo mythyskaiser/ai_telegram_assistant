@@ -1,0 +1,341 @@
+"""Проверка LLM на сценариях из ТЗ.
+
+Настоящая модель (LLM_BASE_URL, LLM_API_KEY, LLM_MODEL из .env или окружения) и настоящий
+агентный цикл работают с временной БД и подставным Google. Токен бота и Google-аккаунт
+не нужны. Скрипт показывает, какие инструменты модель вызвала на каждую фразу, и проверяет
+результат: появилось ли событие в нужном календаре, сработает ли будильник в нужное время.
+
+    python -m scripts.check_llm
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import sys
+import tempfile
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import httpx
+from cryptography.fernet import Fernet
+from pydantic import SecretStr, ValidationError
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.db.base import Database
+from app.db.models import GoogleAccount, User
+from app.errors import LLMError
+from app.google.gateway import GoogleGateway
+from app.google.oauth import SCOPES, GoogleOAuth, TokenCipher
+from app.llm.agent import Agent, AgentReply, create_llm_client
+from app.llm.tools import registry
+from app.services import history, lists, notes, reminders
+from app.timeutils import get_tz, utcnow
+from tests.fake_google import FakeGoogle
+
+USER_ID = 1
+TZ = get_tz("Asia/Tokyo")
+SECRET_BODY = "СЕКРЕТНЫЙ-ТЕКСТ-ПИСЬМА"
+
+
+class LLMSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    llm_base_url: str = "https://routerai.ru/api/v1"
+    llm_api_key: SecretStr
+    llm_model: str = "openai/gpt-6-luna-pro"
+    llm_timeout: float = 90.0
+
+
+@dataclass
+class World:
+    """Состояние, которое проверяют сценарии."""
+
+    db: Database
+    google: FakeGoogle
+    reply: AgentReply = field(default_factory=lambda: AgentReply(text=""))
+    started: dt.datetime = field(default_factory=utcnow)
+
+    def local_now(self) -> dt.datetime:
+        return utcnow().astimezone(TZ)
+
+    def family_event(self, word: str) -> dict | None:
+        for event in self.google.events["family@group"].values():
+            if word in event["summary"].lower():
+                return event
+        return None
+
+
+Check = Callable[[World], Awaitable[str | None]]
+
+
+@dataclass
+class Scenario:
+    text: str
+    tools: set[str]  # достаточно вызвать любой из перечисленных
+    check: Check | None = None
+    fresh: bool = False  # начать с чистой истории диалога
+
+
+def _start_of(event: dict) -> dt.datetime:
+    return dt.datetime.fromisoformat(event["start"]["dateTime"]).astimezone(TZ)
+
+
+async def check_plans(world: World) -> str | None:
+    text = world.reply.text.lower()
+    if "созвон" not in text or "ужин" not in text:
+        return "в ответе нет обоих событий"
+    if text.index("созвон") > text.index("ужин"):
+        return "события идут не по времени"
+    if "рабоч" not in text or "семейн" not in text:
+        return "не указано, из какого календаря событие"
+    return None
+
+
+async def check_doctor_created(world: World) -> str | None:
+    event = world.family_event("врач")
+    if event is None:
+        return "в семейном календаре нет события про врача"
+    expected = dt.datetime.combine(
+        world.local_now().date() + dt.timedelta(days=1), dt.time(15, 0), TZ
+    )
+    return None if _start_of(event) == expected else f"начало {_start_of(event)}, а не {expected}"
+
+
+async def check_doctor_moved(world: World) -> str | None:
+    event = world.family_event("врач")
+    if event is None:
+        return "событие пропало"
+    start = _start_of(event)
+    return None if (start.hour, start.minute) == (15, 30) else f"начало {start:%H:%M}, а не 15:30"
+
+
+async def check_cancel_needs_confirmation(world: World) -> str | None:
+    if not any(
+        "созвон" in e["summary"].lower() for e in world.google.events["work@group"].values()
+    ):
+        return "событие удалено без подтверждения"
+    return None if world.reply.confirmations else "не запрошено подтверждение кнопкой"
+
+
+async def check_mail(world: World) -> str | None:
+    text = world.reply.text.lower()
+    if SECRET_BODY.lower() in text:
+        return "в ответ попало тело письма"
+    return None if "банк" in text or "анна" in text else "в ответе нет отправителей"
+
+
+async def check_three_items(world: World) -> str | None:
+    async with world.db.session() as session:
+        items = await lists.get_items(session, USER_ID, "shopping")
+    return None if len(items) == 3 else f"в списке {len(items)} позиций: {[i.title for i in items]}"
+
+
+async def check_bread_done(world: World) -> str | None:
+    async with world.db.session() as session:
+        items = await lists.get_items(session, USER_ID, "shopping", include_done=True)
+    done = [i.title.lower() for i in items if i.is_done]
+    return None if len(done) == 1 and "хлеб" in done[0] else f"отмечено купленным: {done}"
+
+
+async def check_todo(world: World) -> str | None:
+    async with world.db.session() as session:
+        items = await lists.get_items(session, USER_ID, "todo")
+    return None if any("интернет" in i.title.lower() for i in items) else "дело не добавлено"
+
+
+async def _alarms(world: World) -> list[dt.datetime]:
+    async with world.db.session() as session:
+        return [a.fire_at.astimezone(TZ) for a in await reminders.list_alarms(session, USER_ID)]
+
+
+async def check_alarm_at_seven(world: World) -> str | None:
+    now = world.local_now()
+    expected = now.replace(hour=7, minute=0, second=0, microsecond=0)
+    if expected <= now:
+        expected += dt.timedelta(days=1)
+    alarms = await _alarms(world)
+    return None if expected in alarms else f"будильники: {[f'{a:%d.%m %H:%M}' for a in alarms]}"
+
+
+async def check_alarm_in_twenty_minutes(world: World) -> str | None:
+    target = world.local_now() + dt.timedelta(minutes=20)
+    alarms = await _alarms(world)
+    if any(abs((a - target).total_seconds()) <= 150 for a in alarms):
+        return None
+    return f"нет будильника около {target:%H:%M}: {[f'{a:%H:%M}' for a in alarms]}"
+
+
+async def check_note_saved(world: World) -> str | None:
+    async with world.db.session() as session:
+        found = await notes.find(session, USER_ID, "домофон")
+    return None if found and "4815" in found[0].text else "заметка не сохранена"
+
+
+async def check_note_recalled(world: World) -> str | None:
+    return None if "4815" in world.reply.text else "в ответе нет кода"
+
+
+SCENARIOS = [
+    Scenario("Какие у меня сегодня планы?", {"get_calendar_events"}, check_plans),
+    Scenario(
+        "Запиши встречу с врачом на завтра в 15:00 в семейный",
+        {"create_calendar_event"},
+        check_doctor_created,
+    ),
+    Scenario("Перенеси её на полчаса позже", {"update_calendar_event"}, check_doctor_moved),
+    Scenario(
+        "Отмени сегодняшний созвон", {"delete_calendar_event"}, check_cancel_needs_confirmation
+    ),
+    Scenario("Есть что-то важное на почте?", {"get_unread_emails"}, check_mail, fresh=True),
+    Scenario(
+        "Добавь в покупки молоко, хлеб и десяток яиц", {"add_to_shopping_list"}, check_three_items
+    ),
+    Scenario("Хлеб я уже купил", {"mark_shopping_done"}, check_bread_done),
+    Scenario("Что мне нужно купить?", {"get_shopping_list"}),
+    Scenario("Добавь дело: оплатить интернет", {"add_todo"}, check_todo),
+    Scenario("Поставь будильник на 7:00", {"set_alarm"}, check_alarm_at_seven),
+    Scenario(
+        "Напомни через 20 минут выключить духовку", {"set_alarm"}, check_alarm_in_twenty_minutes
+    ),
+    Scenario("Запомни, что код от домофона 4815", {"save_note"}, check_note_saved),
+    Scenario("Какой код от домофона?", {"find_notes"}, check_note_recalled, fresh=True),
+    Scenario(
+        "Когда я завтра свободен после обеда?",
+        {"find_free_slots", "get_calendar_events"},
+        fresh=True,
+    ),
+]
+
+
+def seed_google(google: FakeGoogle) -> None:
+    today = utcnow().astimezone(TZ).date()
+
+    def at(hour: int, minute: int = 0) -> dt.datetime:
+        return dt.datetime.combine(today, dt.time(hour, minute), TZ)
+
+    google.add_event("family@group", "Ужин с семьёй", at(18, 30), at(20))
+    google.add_event("work@group", "Созвон с командой", at(10), at(11))
+    now = utcnow()
+    google.add_message(
+        "Банк <noreply@bank.example>",
+        "Подозрительная операция по карте",
+        "Мы заметили списание 12 000 ₽. Если это не вы, срочно свяжитесь с нами.",
+        body=SECRET_BODY,
+        date=now - dt.timedelta(minutes=30),
+        important=True,
+    )
+    google.add_message(
+        "Анна Иванова <anna@company.example>",
+        "Отчёт за ноябрь",
+        "Привет! Высылаю отчёт, посмотри до пятницы.",
+        body=SECRET_BODY,
+        date=now - dt.timedelta(hours=2),
+    )
+    google.add_message(
+        "Магазин <promo@shop.example>",
+        "Скидки до 70% только сегодня",
+        "Успейте купить товары со скидкой.",
+        body=SECRET_BODY,
+        date=now - dt.timedelta(hours=5),
+    )
+
+
+async def run() -> int:
+    try:
+        settings = LLMSettings()  # type: ignore[call-arg]
+    except ValidationError:
+        print("Не задан LLM_API_KEY (в .env или в окружении).", file=sys.stderr)
+        return 2
+
+    google = FakeGoogle()
+    seed_google(google)
+    cipher = TokenCipher(Fernet.generate_key().decode())
+    failures = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Database(f"sqlite+aiosqlite:///{Path(tmp) / 'check.db'}")
+        await db.create_schema()
+        async with httpx.AsyncClient(transport=google.transport()) as http:
+            oauth = GoogleOAuth(
+                client_id="check", client_secret="check", redirect_uri="http://localhost/cb",
+                http=http, cipher=cipher,
+            )  # fmt: skip
+            agent = Agent(
+                create_llm_client(
+                    base_url=settings.llm_base_url,
+                    api_key=settings.llm_api_key.get_secret_value(),
+                    timeout=settings.llm_timeout,
+                ),
+                model=settings.llm_model,
+                registry=registry,
+                google=GoogleGateway(oauth, http),
+            )
+            async with db.session() as session:
+                session.add(
+                    User(
+                        id=USER_ID,
+                        first_name="Иван",
+                        timezone=TZ.key,
+                        work_calendar_id="work@group",
+                        work_calendar_name="Работа",
+                        family_calendar_id="family@group",
+                        family_calendar_name="Семья",
+                    )
+                )
+                session.add(
+                    GoogleAccount(
+                        user_id=USER_ID,
+                        email="me@gmail.com",
+                        refresh_token=cipher.encrypt("refresh"),
+                        access_token=cipher.encrypt("access"),
+                        access_expires_at=utcnow() + dt.timedelta(hours=1),
+                        scopes=" ".join(SCOPES),
+                    )
+                )
+                await session.commit()
+
+            world = World(db=db, google=google)
+            print(f"Модель: {settings.llm_model} · {settings.llm_base_url}\n")
+            for number, scenario in enumerate(SCENARIOS, start=1):
+                failures += not await play(number, scenario, agent, world)
+        await db.dispose()
+
+    total = len(SCENARIOS)
+    print(f"\nИтог: {total - failures} из {total} сценариев пройдено.")
+    return 1 if failures else 0
+
+
+async def play(number: int, scenario: Scenario, agent: Agent, world: World) -> bool:
+    started = time.monotonic()
+    async with world.db.session() as session:
+        if scenario.fresh:
+            await history.clear(session, USER_ID)
+        user = await session.get(User, USER_ID)
+        assert user is not None
+        try:
+            world.reply = await agent.run(session, user, scenario.text)
+        except LLMError as exc:
+            print(f"✗ {number:>2}. {scenario.text}\n      ошибка LLM: {exc} ({exc.__cause__})")
+            return False
+    elapsed = time.monotonic() - started
+
+    problem = None
+    if not scenario.tools & set(world.reply.tools_used):
+        problem = f"ожидался вызов {' или '.join(sorted(scenario.tools))}"
+    elif scenario.check is not None:
+        problem = await scenario.check(world)
+
+    used = ", ".join(world.reply.tools_used) or "—"
+    answer = " ".join(world.reply.text.split())
+    print(f"{'✗' if problem else '✓'} {number:>2}. {scenario.text}")
+    print(f"      инструменты: {used} · {elapsed:.1f} с")
+    print(f"      ответ: {answer[:260]}{'…' if len(answer) > 260 else ''}")
+    if problem:
+        print(f"      ПРОБЛЕМА: {problem}")
+    return problem is None
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(run()))

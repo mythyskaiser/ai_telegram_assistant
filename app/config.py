@@ -6,6 +6,7 @@ from functools import lru_cache
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from cryptography.fernet import Fernet
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
@@ -17,6 +18,8 @@ class Settings(BaseSettings):
     bot_token: SecretStr
     # Пустой список — бот открыт для всех. Иначе отвечает только перечисленным Telegram ID.
     allowed_user_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
+    # Адрес своего сервера Bot API, если он используется вместо api.telegram.org.
+    telegram_api_url: str = ""
 
     # --- LLM (любой OpenAI-совместимый API; по умолчанию RouterAI) ---
     llm_base_url: str = "https://routerai.ru/api/v1"
@@ -66,6 +69,18 @@ class Settings(BaseSettings):
             ZoneInfo(value)
         except (ZoneInfoNotFoundError, ValueError) as exc:
             raise ValueError(f"неизвестный часовой пояс: {value}") from exc
+        return value
+
+    @field_validator("token_encryption_key")
+    @classmethod
+    def _check_encryption_key(cls, value: SecretStr) -> SecretStr:
+        try:
+            Fernet(value.get_secret_value().encode())
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                'нужен ключ Fernet; сгенерировать: python -c "from cryptography.fernet '
+                'import Fernet; print(Fernet.generate_key().decode())"'
+            ) from exc
         return value
 
     @property

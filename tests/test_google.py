@@ -14,7 +14,7 @@ from app.errors import AssistantError, CalendarsNotConfigured, GoogleNotConnecte
 from app.google.calendar import CalendarEvent, free_slots
 from app.google.oauth import parse_redirect
 from app.timeutils import day_bounds, get_tz, utcnow
-from tests.conftest import FakeGoogle
+from tests.fake_google import FakeGoogle
 
 TOKYO = get_tz("Asia/Tokyo")
 DAY = dt.date(2026, 11, 28)
