@@ -78,6 +78,9 @@ Telegram ──► aiogram: текст, голос, команды, кнопки
 
 ## Быстрый старт
 
+Пошаговая памятка для запуска на Windows, с туннелем ngrok и разбором частых ошибок, —
+в [GETSTARTED.md](GETSTARTED.md).
+
 Понадобятся: токен бота от [@BotFather](https://t.me/BotFather), ключ RouterAI (или другого
 OpenAI-совместимого API) и, для календарей с почтой, OAuth-клиент Google (см. ниже).
 
