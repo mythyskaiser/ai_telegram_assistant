@@ -8,7 +8,14 @@ import re
 from collections.abc import Sequence
 from zoneinfo import ZoneInfo
 
-from app.db.models import Note, Reminder, ShoppingItem, UserFact, WebSubscription
+from app.db.models import (
+    MailContact,
+    Note,
+    Reminder,
+    ShoppingItem,
+    UserFact,
+    WebSubscription,
+)
 from app.google.calendar import CALENDAR_EMOJI, CalendarEvent
 from app.google.gmail import EmailMeta
 from app.llm.websearch import WebAnswer
@@ -330,4 +337,59 @@ def format_subscriptions(items: Sequence[WebSubscription], limit: int) -> str:
         repeat = WEB_REPEAT_LABELS.get(item.repeat, item.repeat)
         lines.append(f"• {item.time}, {repeat} — {esc(item.query)}")
     lines += ["", f"<i>Нажми на кнопку, чтобы удалить. Всего можно до {limit}.</i>"]
+    return "\n".join(lines)
+
+
+CONTACT_MAIL_LIMIT = 5
+
+
+def format_contact_mail(letters: Sequence[tuple[MailContact, EmailMeta]], now: dt.datetime) -> str:
+    """Письма от важных отправителей: кто, адрес, тема, когда и начало письма.
+
+    Текст письма целиком бот не скачивает — показывается только фрагмент, который Gmail
+    отдаёт вместе с заголовками.
+    """
+    one = len(letters) == 1
+    blocks = [
+        "✉️ <b>Письмо от важного отправителя</b>" if one else "✉️ <b>Письма от важных людей</b>"
+    ]
+    for contact, email in letters[:CONTACT_MAIL_LIMIT]:
+        # Имя — как его записал пользователь; у отправителя без имени остаётся один адрес.
+        who = f"<b>{esc(contact.name)}</b> · " if contact.name else ""
+        block = (
+            f"{who}{esc(contact.email)}\n"
+            f"<b>{esc(email.subject)}</b>\n"
+            f"<i>{fmt_datetime_relative(email.date, now)}</i>"
+        )
+        if email.snippet:
+            block += f"\n{esc(email.snippet)}"
+        blocks.append(block)
+    if len(letters) > CONTACT_MAIL_LIMIT:
+        blocks.append(f"…и ещё {len(letters) - CONTACT_MAIL_LIMIT} — /mail")
+    return "\n\n".join(blocks)
+
+
+def format_contacts(items: Sequence[MailContact], limit: int, google_connected: bool) -> str:
+    warning = (
+        ""
+        if google_connected
+        else "\n\n⚠️ Google не подключён — письма начнут приходить после /connect."
+    )
+    if not items:
+        return (
+            "✉️ Важных отправителей пока нет.\n\n"
+            "Запиши людей, письма от которых нельзя пропустить, — например: «запиши важную "
+            "почту: Иванов Виталий — ivanov@example.com». Новые письма от них я буду присылать "
+            f"сюда: отправителя, тему и начало письма.{warning}"
+        )
+    lines = ["✉️ <b>Важные отправители</b>", ""]
+    for item in items:
+        name = f"{esc(item.name)} — " if item.name else ""
+        lines.append(f"• {name}{esc(item.email)}")
+    lines += [
+        "",
+        "<i>Новые непрочитанные письма от этих людей я пересылаю сюда: отправителя, тему и "
+        "начало письма. Почту проверяю раз в 15 минут, в том числе ночью. Нажми на кнопку, "
+        f"чтобы убрать человека. Всего можно до {limit}.</i>{warning}",
+    ]
     return "\n".join(lines)

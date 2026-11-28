@@ -332,3 +332,26 @@ class AppState(Base):
 
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     value: Mapped[str] = mapped_column(Text)
+
+
+class MailContact(Base):
+    """Важный отправитель: письма с этого адреса бот пересылает пользователю в Telegram."""
+
+    __tablename__ = "mail_contacts"
+    __table_args__ = (UniqueConstraint("user_id", "email"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    name: Mapped[str] = mapped_column(String(128), default="")
+    email: Mapped[str] = mapped_column(String(255))  # в нижнем регистре
+    # Письма новее этого момента ещё не пересланы. Изначально это время добавления: о письмах,
+    # пришедших раньше, бот не сообщает.
+    seen_until: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+    @property
+    def title(self) -> str:
+        """Как называть отправителя: записанное имя, а без него — адрес."""
+        return self.name or self.email

@@ -16,7 +16,7 @@ from aiogram.types import (
 )
 
 from app.bot.formatting import alarm_line, habit_label, item_label
-from app.db.models import NewsChannel, Reminder, User, UserFact, WebSubscription
+from app.db.models import MailContact, NewsChannel, Reminder, User, UserFact, WebSubscription
 from app.services.dates import Upcoming
 from app.services.habits import HabitState
 from app.services.lists import Item, ListKind
@@ -91,6 +91,10 @@ class SubscriptionCb(CallbackData, prefix="ws"):
 class NewsCb(CallbackData, prefix="nw"):
     action: str  # digest — собрать сводку сейчас, remove — убрать канал
     channel_id: int = 0
+
+
+class ContactCb(CallbackData, prefix="mc"):
+    contact_id: int
 
 
 class EveningCb(CallbackData, prefix="ev"):
@@ -322,6 +326,22 @@ def news_keyboard(channels: Sequence[NewsChannel]) -> InlineKeyboardMarkup | Non
         for item in channels
     ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def contacts_keyboard(items: Sequence[MailContact]) -> InlineKeyboardMarkup | None:
+    if not items:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=_short(f"❌ {item.title}"),
+                    callback_data=ContactCb(contact_id=item.id).pack(),
+                )
+            ]
+            for item in items
+        ]
+    )
 
 
 def evening_keyboard(*, habits_left: bool, can_move: bool) -> InlineKeyboardMarkup | None:

@@ -17,11 +17,20 @@ from app.bot.keyboards import fired_alarm_keyboard, habit_reminder_keyboard
 from app.bot.news import run_digest
 from app.bot.screens import send_evening_messages
 from app.bot.sending import send_html
-from app.db.models import GoogleAccount, Habit, OAuthState, Reminder, User, WebSubscription
+from app.db.models import (
+    GoogleAccount,
+    Habit,
+    MailContact,
+    OAuthState,
+    Reminder,
+    User,
+    WebSubscription,
+)
 from app.deps import Deps
 from app.errors import AssistantError
+from app.google.gmail import MAX_EMAILS
 from app.google.oauth import STATE_TTL
-from app.services import actions, habits, history, lists, reminders, web
+from app.services import actions, contacts, habits, history, lists, reminders, web
 from app.services.users import in_quiet_hours, now_for, tz_of
 from app.timeutils import UTC, fmt_datetime_relative, fmt_time, parse_hhmm, utcnow
 
@@ -51,6 +60,9 @@ def build_scheduler(deps: Deps) -> AsyncIOScheduler:
     scheduler.add_job(remind_habits, "cron", second=40, args=[deps], id="habits")
     scheduler.add_job(
         check_important_mail, "cron", minute="*/15", second=50, args=[deps], id="mail_alerts"
+    )
+    scheduler.add_job(
+        forward_contact_mail, "cron", minute="*/15", second=20, args=[deps], id="contact_mail"
     )
     scheduler.add_job(
         send_web_subscriptions, "cron", second=55, args=[deps], id="web_subscriptions"
@@ -342,6 +354,11 @@ async def _alert_user_about_mail(deps: Deps, session: AsyncSession, user: User) 
     if not fresh:
         return 0
     user.mail_alert_cursor = max(e.date for e in fresh)
+    # Письма от важных отправителей приходят отдельным сообщением — здесь их не повторяем.
+    forwarded = {c.email for c in await contacts.list_contacts(session, user.id)}
+    fresh = [e for e in fresh if e.sender_email.lower() not in forwarded]
+    if not fresh:
+        return 0
     local_now = now_for(user)
     blocks = ["📬 <b>Важное письмо</b>" if len(fresh) == 1 else "📬 <b>Важные письма</b>"]
     for email in fresh[:MAIL_ALERT_LIMIT]:
@@ -356,6 +373,61 @@ async def _alert_user_about_mail(deps: Deps, session: AsyncSession, user: User) 
         blocks.append(f"…и ещё {len(fresh) - MAIL_ALERT_LIMIT} — /mail")
     text = "\n\n".join(blocks)
     await send_html(deps.bot, user.id, text)
+    await history.note_bot_message(session, user.id, text)
+    return 1
+
+
+# --- письма от важных отправителей ---
+
+
+async def forward_contact_mail(deps: Deps) -> int:
+    """Пересылает в Telegram новые непрочитанные письма от важных отправителей.
+
+    Тихие часы здесь не действуют: человек сам назвал тех, чьи письма нельзя пропустить.
+    Возвращает число отправленных сообщений.
+    """
+    if not deps.google.configured:
+        return 0
+    sent = 0
+    async with deps.db.session() as session:
+        stmt = (
+            select(User)
+            .join(GoogleAccount, GoogleAccount.user_id == User.id)
+            .where(User.id.in_(select(MailContact.user_id)))
+        )
+        for user in (await session.scalars(stmt)).all():
+            try:
+                sent += await _forward_letters(deps, session, user)
+                await session.commit()
+            except AssistantError as exc:
+                await session.rollback()
+                log.info("почта пользователя %s недоступна: %s", user.id, exc)
+            except TelegramForbiddenError:
+                await session.rollback()
+            except Exception:
+                await session.rollback()
+                log.exception("ошибка при пересылке писем пользователю %s", user.id)
+    return sent
+
+
+async def _forward_letters(deps: Deps, session: AsyncSession, user: User) -> int:
+    by_email = {c.email: c for c in await contacts.list_contacts(session, user.id)}
+    gmail = await deps.google.gmail(session, user)
+    emails = await gmail.unread(limit=MAX_EMAILS, query=contacts.gmail_query(list(by_email)))
+    letters = []
+    for email in emails:
+        # Поиск Gmail нестрогий, поэтому адрес сверяется точно.
+        contact = by_email.get(email.sender_email.lower())
+        if contact is not None and email.date > contact.seen_until:
+            letters.append((contact, email))
+    if not letters:
+        return 0
+    letters.sort(key=lambda pair: pair[1].date)
+    text = fmt.format_contact_mail(letters, now_for(user))
+    await send_html(deps.bot, user.id, text)
+    # Отметка ставится после отправки: если сообщение не ушло, письмо придёт в следующий раз.
+    for contact, email in letters:
+        contact.seen_until = max(contact.seen_until, email.date)
     await history.note_bot_message(session, user.id, text)
     return 1
 

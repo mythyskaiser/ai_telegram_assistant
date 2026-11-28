@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import itertools
 import json
+import re
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -130,6 +131,13 @@ class FakeGoogle:
         if path == "/messages":
             if "is:important" in params.get("q", ""):
                 unread = [m for m in unread if "IMPORTANT" in m["labelIds"]]
+            senders = re.search(r"from:\(([^)]*)\)", params.get("q", ""))
+            if senders:
+                # Настоящий поиск Gmail нестрогий: адрес совпадает и как часть более длинного.
+                wanted = [a.lower() for a in senders.group(1).split(" OR ")]
+                unread = [
+                    m for m in unread if any(a in m["headers"]["From"].lower() for a in wanted)
+                ]
             limit = int(params.get("maxResults", 100))
             return httpx.Response(200, json={"messages": [{"id": m["id"]} for m in unread[:limit]]})
         message = self.messages.get(path.removeprefix("/messages/"))

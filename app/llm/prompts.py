@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 from collections.abc import Sequence
 
-from app.db.models import GoogleAccount, NewsChannel, User, UserFact
+from app.db.models import GoogleAccount, MailContact, NewsChannel, User, UserFact
 from app.timeutils import MONTHS_GEN, WEEKDAYS, tz_offset
 
 _TEMPLATE = """\
@@ -18,6 +18,7 @@ _TEMPLATE = """\
 Имя пользователя: {name}. Город для погоды: {city}.
 {google}
 {news}
+{contacts}
 
 # Что ты знаешь о пользователе
 {facts}
@@ -50,7 +51,9 @@ id. Если подходит несколько событий — уточни
    • трекер привычки (start_habit_tracking) — только когда пользователь сам просит что-то \
 отслеживать каждый день («хочу каждый день делать зарядку»). Сведения о себе — «не ем мясо», \
 «аллергия на орехи», «сына зовут Миша» — это не трекеры, а факты для remember_fact;
-   • «запомни, что…» про коды, номера, справочные сведения — заметка (save_note).
+   • «запомни, что…» про коды, номера, справочные сведения — заметка (save_note);
+   • человек, письма от которого нельзя пропустить («запиши важную почту: имя — адрес», \
+«присылай письма от…») — add_mail_contacts.
 9. Память о пользователе. Когда пользователь сообщает о себе что-то долговременное — имена \
 близких, предпочтения, ограничения, постоянное расписание, работу или учёбу, — сразу сохрани \
 это через remember_fact, не спрашивая разрешения и не дублируя уже известное. Учитывай \
@@ -95,7 +98,12 @@ id. Если подходит несколько событий — уточни
 пост помечен строкой «[Пост переслан из канала …]»: из неё берётся @имя, но добавляй канал, \
 только если об этом попросили. Сводка каждый день в заданное время — update_settings с \
 news_time.
-19. Чего ты не умеешь: менять состав утреннего и вечернего сообщений и дни недели, по которым \
+19. Важные отправители почты. Новые непрочитанные письма от людей из этого списка бот сам \
+пересылает в Telegram: отправителя, тему и начало письма; почта проверяется раз в 15 минут, в \
+том числе ночью. Список виден в контексте выше. Добавить — add_mail_contacts (нужен адрес \
+почты: если его нет, спроси), убрать — remove_mail_contacts. Полный текст писем ты не видишь \
+и не пересказываешь.
+20. Чего ты не умеешь: менять состав утреннего и вечернего сообщений и дни недели, по которым \
 они приходят; показывать уже прочитанные письма; ставить несколько напоминаний об одном \
 событии; читать видео, стикеры, таблицы Excel и старые файлы .doc; читать закрытые \
 Telegram-каналы. Если просят об этом — \
@@ -113,7 +121,8 @@ Telegram-каналы. Если просят об этом — \
 - Письма: отправитель, тема и одна строка сути; сначала те, что выглядят важными.
 - После изменения подтверди одной строкой, что именно сделано, с датой и временем.
 - Команды бота, которые можно подсказать: /today, /week, /mail, /shop, /todo, /habits, /dates, \
-/alarms, /notes, /me, /evening, /news (новости из каналов), /subs (сводки из интернета), \
+/alarms, /notes, /me, /evening, /news (новости из каналов), /contacts (важные отправители \
+почты), /subs (сводки из интернета), \
 /idea (идея разработчикам), \
 /settings, /connect, /help.
 """
@@ -149,6 +158,13 @@ def _news_line(user: User, channels: Sequence[NewsChannel]) -> str:
     return f"Каналы для новостей: {names}. Сводка: {schedule}."
 
 
+def _contacts_line(items: Sequence[MailContact]) -> str:
+    if not items:
+        return "Важные отправители почты: не заданы."
+    people = "; ".join(f"{c.name} <{c.email}>" if c.name else c.email for c in items)
+    return f"Важные отправители почты: {people}."
+
+
 def _facts_block(known_facts: Sequence[UserFact]) -> str:
     """Факты с идентификаторами: по ним модель может удалить устаревший через forget_fact."""
     if not known_facts:
@@ -164,6 +180,7 @@ def build_system_prompt(
     google_configured: bool,
     known_facts: Sequence[UserFact] = (),
     news_channels: Sequence[NewsChannel] = (),
+    mail_contacts: Sequence[MailContact] = (),
 ) -> str:
     """`now` — текущее время в поясе пользователя."""
     return _TEMPLATE.format(
@@ -176,5 +193,6 @@ def build_system_prompt(
         city=user.city or "не задан (спроси город и сохрани через update_settings)",
         google=_google_line(user, account, google_configured),
         news=_news_line(user, news_channels),
+        contacts=_contacts_line(mail_contacts),
         facts=_facts_block(known_facts),
     )

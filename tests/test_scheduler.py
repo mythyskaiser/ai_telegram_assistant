@@ -212,5 +212,5 @@ def test_scheduler_has_all_jobs(deps: Deps) -> None:
     scheduler = jobs.build_scheduler(deps)
     assert {job.id for job in scheduler.get_jobs()} == {
         "reminders", "calendar_scan", "morning", "evening", "habits", "mail_alerts",
-        "web_subscriptions", "news_digests", "cleanup",
+        "contact_mail", "web_subscriptions", "news_digests", "cleanup",
     }  # fmt: skip

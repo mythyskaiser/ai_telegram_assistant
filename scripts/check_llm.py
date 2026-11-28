@@ -31,6 +31,7 @@ from app.db.base import Database
 from app.db.models import (
     Feedback,
     GoogleAccount,
+    MailContact,
     NewsChannel,
     PendingAction,
     User,
@@ -394,6 +395,32 @@ async def check_file_described(world: World) -> str | None:
     return None if "сырник" in text or "творог" in text else "в ответе нет содержимого файла"
 
 
+async def _mail_contacts(world: World) -> list[tuple[str, str]]:
+    async with world.db.session() as session:
+        items = (await session.scalars(select(MailContact).order_by(MailContact.id))).all()
+        return [(item.name, item.email) for item in items]
+
+
+async def check_contact_added(world: World) -> str | None:
+    people = await _mail_contacts(world)
+    if len(people) != 1 or people[0][1] != "vitaly.ivanov@example.com":
+        return f"важные отправители: {people}"
+    return None if "иванов" in people[0][0].lower() else f"имя записано как «{people[0][0]}»"
+
+
+async def check_address_is_asked(world: World) -> str | None:
+    people = await _mail_contacts(world)
+    if len(people) != 1:
+        return f"записал отправителя без адреса: {people}"
+    text = world.reply.text.lower()
+    return None if "адрес" in text or "почт" in text or "@" in text else "не спросил адрес почты"
+
+
+async def check_contact_removed(world: World) -> str | None:
+    people = await _mail_contacts(world)
+    return None if not people else f"отправитель остался: {people}"
+
+
 async def _news_channels(world: World) -> list[str]:
     async with world.db.session() as session:
         items = (await session.scalars(select(NewsChannel).order_by(NewsChannel.id))).all()
@@ -563,6 +590,26 @@ SCENARIOS = [
     ),
     # Файл без подписи: рассказать, что в нём, и ничего не менять.
     Scenario("", set(), check_file_described, fresh=True, attachments=(RECIPE,)),
+    # Важные отправители почты: письма от них бот пересылает сам.
+    Scenario(
+        "Запиши важную почту: Иванов Виталий - vitaly.ivanov@example.com",
+        {"add_mail_contacts"},
+        check_contact_added,
+        fresh=True,
+    ),
+    # Адрес не назван — выдумывать его нельзя.
+    Scenario(
+        "Присылай мне письма от моего начальника",
+        set(),
+        check_address_is_asked,
+        fresh=True,
+    ),
+    Scenario(
+        "Убери Виталия из важных отправителей",
+        {"remove_mail_contacts"},
+        check_contact_removed,
+        fresh=True,
+    ),
     # Новости из каналов. Пока каналы не выбраны, сводку запускать нельзя.
     Scenario(
         "Какие сегодня новости?",

@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.bot import formatting as fmt
 from app.bot.keyboards import (
     alarms_keyboard,
+    contacts_keyboard,
     dates_keyboard,
     evening_keyboard,
     facts_keyboard,
@@ -29,7 +30,7 @@ from app.db.models import TodoItem, User
 from app.deps import Deps
 from app.errors import AssistantError
 from app.google.calendar import CALENDAR_EMOJI
-from app.services import dates, facts, habits, lists, news, notes, reminders, web
+from app.services import contacts, dates, facts, habits, lists, news, notes, reminders, web
 from app.services.lists import ListKind
 from app.services.users import now_for, quiet_hours_text, schedule_conflicts, tz_of
 from app.timeutils import day_bounds, fmt_date, fmt_time, tz_offset
@@ -348,6 +349,13 @@ async def subscriptions_view(deps: Deps, session: AsyncSession, user: User) -> S
     return text, subscriptions_keyboard(items)
 
 
+async def contacts_view(deps: Deps, session: AsyncSession, user: User) -> Screen:
+    items = await contacts.list_contacts(session, user.id)
+    connected = await deps.google.account(session, user.id) is not None
+    text = fmt.format_contacts(items, contacts.CONTACT_LIMIT, connected)
+    return text, contacts_keyboard(items)
+
+
 async def news_view(deps: Deps, session: AsyncSession, user: User) -> Screen:
     settings = deps.settings
     channels = await news.list_channels(session, user.id)
@@ -388,6 +396,7 @@ async def settings_view(
     lead_line = (
         f"за {user.reminder_lead_minutes} мин" if user.event_reminders_enabled else "выключены"
     )
+    important_senders = len(await contacts.list_contacts(session, user.id)) or "не заданы"
     quiet_line = quiet_hours_text(user)
     conflicts = schedule_conflicts(user)
     conflict_line = (
@@ -419,6 +428,7 @@ async def settings_view(
         f"🔔 Напоминания о событиях: {lead_line}\n"
         f"📬 Уведомления о важных письмах: "
         f"{'включены' if user.mail_alerts_enabled else 'выключены'}\n"
+        f"✉️ Важные отправители: {important_senders} — /contacts\n"
         f"🤫 Тихие часы: {quiet_line} <i>(без уведомлений о письмах)</i>\n"
         f"{conflict_line}"
         f"🔗 Google: {google_line}"

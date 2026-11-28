@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from aiogram import F, Router
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,6 +12,7 @@ from app.bot.formatting import esc, habit_label
 from app.bot.handlers.chat import process_text
 from app.bot.keyboards import (
     BTN_HABITS,
+    ContactCb,
     DateCb,
     EveningCb,
     FactCb,
@@ -22,7 +23,7 @@ from app.bot.screens import send_evening_messages
 from app.bot.sending import drop_keyboard, edit_or_ignore
 from app.db.models import User
 from app.deps import Deps
-from app.services import dates, facts, habits, web
+from app.services import contacts, dates, facts, habits, web
 from app.services.users import now_for
 
 router = Router(name="life")
@@ -135,6 +136,53 @@ async def on_subscription_delete(
     text, keyboard = await views.subscriptions_view(deps, session, user)
     await edit_or_ignore(query, text, keyboard)
     await query.answer("Подписка удалена" if removed else "Этой подписки уже нет")
+
+
+# --- важные отправители почты ---
+
+
+@router.message(Command("contacts"))
+async def cmd_contacts(
+    message: Message, command: CommandObject, deps: Deps, session: AsyncSession, user: User
+) -> None:
+    """Экран важных отправителей; «/contacts Иванов Виталий - ivanov@example.com» добавляет."""
+    if command.args and command.args.strip():
+        pairs = contacts.parse_contacts(command.args)
+        if not pairs:
+            await message.answer(
+                "Не вижу адреса почты. Напиши так: "
+                "<code>/contacts Иванов Виталий - ivanov@example.com</code>"
+            )
+            return
+        lines = []
+        for name, email in pairs:
+            try:
+                item, created = await contacts.add(session, user.id, name, email)
+            except contacts.ContactLimit:
+                lines.append(
+                    f"⚠️ {esc(email)}: отправителей уже {contacts.CONTACT_LIMIT} — это предел. "
+                    "Убери лишнего кнопкой ниже."
+                )
+            else:
+                mark = "✅ Записал" if created else "Уже есть"
+                lines.append(f"{mark}: {esc(item.title)} — {esc(item.email)}")
+        await message.answer("\n".join(lines))
+    text, keyboard = await views.contacts_view(deps, session, user)
+    await message.answer(text, reply_markup=keyboard)
+
+
+@router.callback_query(ContactCb.filter())
+async def on_contact_delete(
+    query: CallbackQuery,
+    callback_data: ContactCb,
+    deps: Deps,
+    session: AsyncSession,
+    user: User,
+) -> None:
+    removed = await contacts.remove(session, user.id, callback_data.contact_id)
+    text, keyboard = await views.contacts_view(deps, session, user)
+    await edit_or_ignore(query, text, keyboard)
+    await query.answer("Отправитель убран" if removed else "Этого человека уже нет в списке")
 
 
 # --- вечер ---

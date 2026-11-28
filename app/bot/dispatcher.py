@@ -41,6 +41,7 @@ COMMANDS = [
     BotCommand(command="notes", description="Заметки"),
     BotCommand(command="me", description="Что я о тебе помню"),
     BotCommand(command="evening", description="Итоги дня и планы на завтра"),
+    BotCommand(command="contacts", description="Важные отправители почты"),
     BotCommand(command="news", description="Новости из каналов"),
     BotCommand(command="subs", description="Сводки из интернета"),
     BotCommand(command="settings", description="Настройки"),

@@ -26,7 +26,7 @@ from app.llm.tools.registry import (
     ToolLimits,
     ToolRegistry,
 )
-from app.services import facts, history, news
+from app.services import contacts, facts, history, news
 from app.services.users import now_for
 from app.weather import WeatherService
 
@@ -136,6 +136,7 @@ class Agent:
             google_configured=self._google.configured,
             known_facts=await facts.list_all(session, user.id),
             news_channels=await news.list_channels(session, user.id),
+            mail_contacts=await contacts.list_contacts(session, user.id),
         )
         past = await history.load(
             session,
