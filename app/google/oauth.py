@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import datetime as dt
 import hashlib
@@ -41,6 +42,14 @@ class _TokenRejected(Exception):
     def __init__(self, error: str) -> None:
         self.error = error
         super().__init__(error)
+
+
+class AlreadyConnected(AssistantError):
+    """Вход по этой ссылке уже завершён: адрес возврата запросили повторно."""
+
+    def __init__(self, user_id: int) -> None:
+        self.user_id = user_id
+        super().__init__("Вход уже выполнен: Google подключён.")
 
 
 class TokenCipher:
@@ -92,6 +101,9 @@ class GoogleOAuth:
         self.redirect_uri = redirect_uri
         self._http = http
         self._cipher = cipher
+        # Завершения входа идут по одному: параллельный повтор того же запроса дождётся
+        # первого и увидит, что вход уже выполнен, а не попытается обменять код второй раз.
+        self._complete_lock = asyncio.Lock()
 
     @property
     def configured(self) -> bool:
@@ -137,17 +149,29 @@ class GoogleOAuth:
         code: str,
         expected_user_id: int | None = None,
     ) -> GoogleAccount:
-        """Меняет код авторизации на токены и сохраняет их для пользователя из state."""
+        """Меняет код авторизации на токены и сохраняет их для пользователя из state.
+
+        Результат фиксируется в БД здесь же. Повторный вызов с тем же state поднимает
+        `AlreadyConnected`.
+        """
         if not self.configured:
             raise GoogleNotConfigured()
-        row = await session.get(OAuthState, state)
-        if row is None or utcnow() - row.created_at > STATE_TTL:
-            raise AssistantError("Ссылка для входа устарела. Запроси новую командой /connect.")
-        if expected_user_id is not None and row.user_id != expected_user_id:
-            raise AssistantError("Эта ссылка была выдана другому пользователю.")
-        user_id, verifier = row.user_id, row.code_verifier
-        await session.delete(row)
+        async with self._complete_lock:
+            row = await session.get(OAuthState, state)
+            if row is None or utcnow() - row.created_at > STATE_TTL:
+                raise AssistantError("Ссылка для входа устарела. Запроси новую командой /connect.")
+            if expected_user_id is not None and row.user_id != expected_user_id:
+                raise AssistantError("Эта ссылка была выдана другому пользователю.")
+            if row.completed_at is not None:
+                raise AlreadyConnected(row.user_id)
+            account = await self._exchange(session, row.user_id, code, row.code_verifier)
+            row.completed_at = utcnow()
+            await session.commit()
+            return account
 
+    async def _exchange(
+        self, session: AsyncSession, user_id: int, code: str, verifier: str
+    ) -> GoogleAccount:
         try:
             payload = await self._token_request(
                 {

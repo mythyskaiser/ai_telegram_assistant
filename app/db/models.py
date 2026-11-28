@@ -101,6 +101,9 @@ class OAuthState(Base):
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"))
     code_verifier: Mapped[str] = mapped_column(String(128))
     created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
+    # Когда вход по этому state завершён. Запись не удаляется сразу: браузер может запросить
+    # адрес возврата повторно (обновление страницы), и это не должно выглядеть как ошибка.
+    completed_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
 
 
 class ShoppingItem(Base):

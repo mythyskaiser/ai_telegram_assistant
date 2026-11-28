@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import openai
 import pytest
+from aiogram.exceptions import TelegramNetworkError
 from aiohttp.test_utils import TestClient, TestServer
 from sqlalchemy import select
 
@@ -436,3 +438,82 @@ async def test_buttons_reject_other_users_data(
     async with deps.db.session() as session:
         stored = await session.get(Reminder, alarm.id)
         assert stored is not None and stored.status == "pending"
+
+
+# --- повторные запросы адреса возврата и подсказка про ngrok ---
+
+
+async def _begin_connect(tg: UpdateFactory, telegram: FakeTelegram) -> str:
+    await tg.text("/connect")
+    link = buttons(telegram.of("SendMessage")[-1])[0].url
+    return parse_qs(urlsplit(link).query)["state"][0]
+
+
+async def test_reopened_callback_page_is_not_an_error(
+    deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, google: FakeGoogle, user: User
+) -> None:
+    state = await _begin_connect(tg, telegram)
+    params = {"state": state, "code": "4/abc"}
+    async with TestClient(TestServer(create_app(deps))) as client:
+        first = await client.get("/oauth/google/callback", params=params)
+        telegram.clear()
+        again = await client.get("/oauth/google/callback", params=params)  # обновили страницу
+        page = await again.text()
+    assert (first.status, again.status) == (200, 200)
+    assert "Google подключён" in page
+    assert telegram.calls == []  # повторно пользователю ничего не пишем
+    assert google.paths("POST").count("POST /token") == 1  # код обменян один раз
+
+    # То же при повторной отправке адреса сообщением.
+    await tg.text(f"http://localhost:8080/oauth/google/callback?state={state}&code=4/abc")
+    assert "уже подключён" in telegram.last_text
+
+
+async def test_simultaneous_callback_requests_connect_once(
+    deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, google: FakeGoogle, user: User
+) -> None:
+    state = await _begin_connect(tg, telegram)
+    telegram.clear()
+    params = {"state": state, "code": "4/abc"}
+    async with TestClient(TestServer(create_app(deps))) as client:
+        responses = await asyncio.gather(
+            *(client.get("/oauth/google/callback", params=params) for _ in range(3))
+        )
+    assert [r.status for r in responses] == [200, 200, 200]
+    assert google.paths("POST").count("POST /token") == 1
+    connected = [t for t in telegram.texts if "Google подключён" in t]
+    assert len(connected) == 1
+
+
+async def test_failed_telegram_notice_does_not_fail_the_sign_in(
+    deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, user: User,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    state = await _begin_connect(tg, telegram)
+
+    async def unreachable(bot: Any, method: Any, timeout: Any = None) -> Any:
+        raise TelegramNetworkError(method=method, message="connection lost")
+
+    monkeypatch.setattr(telegram, "make_request", unreachable)
+    async with TestClient(TestServer(create_app(deps))) as client:
+        response = await client.get(
+            "/oauth/google/callback", params={"state": state, "code": "4/abc"}
+        )
+        page = await response.text()
+    assert response.status == 200 and "Google подключён" in page
+    async with deps.db.session() as session:
+        assert await session.get(GoogleAccount, USER_ID) is not None
+
+
+async def test_connect_message_explains_ngrok_warning_page(
+    deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, user: User
+) -> None:
+    await tg.text("/connect")
+    assert "ngrok" not in telegram.last_text  # адрес возврата на localhost — подсказка не нужна
+
+    deps.google.oauth.redirect_uri = "https://my-bot.ngrok-free.dev/oauth/google/callback"
+    await tg.text("/connect")
+    shown = telegram.last_text
+    assert "ERR_NGROK_6024" in shown and "Visit Site" in shown and "не ошибка" in shown
+    link = buttons(telegram.of("SendMessage")[-1])[0].url
+    assert parse_qs(urlsplit(link).query)["redirect_uri"] == [deps.google.oauth.redirect_uri]

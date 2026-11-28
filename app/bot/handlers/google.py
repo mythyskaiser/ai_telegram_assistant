@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from urllib.parse import urlsplit
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
@@ -14,11 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.bot.formatting import esc
 from app.bot.keyboards import CalendarPickCb, calendar_pick_keyboard, connect_keyboard
 from app.bot.sending import drop_keyboard, edit_or_ignore
-from app.db.models import User
+from app.db.models import GoogleAccount, User
 from app.deps import Deps
 from app.errors import AssistantError
 from app.google.calendar import CALENDAR_EMOJI
-from app.google.oauth import SCOPE_CALENDAR, SCOPE_GMAIL, parse_redirect
+from app.google.oauth import SCOPE_CALENDAR, SCOPE_GMAIL, AlreadyConnected, parse_redirect
 from app.services import actions
 
 log = logging.getLogger(__name__)
@@ -54,6 +55,14 @@ async def send_connect_link(deps: Deps, session: AsyncSession, user: User) -> No
     lines += [
         "1. Нажми кнопку ниже и разреши доступ к календарю и чтению почты.\n"
         "2. Я сам напишу сюда, когда всё получится.",
+    ]
+    if "ngrok" in (urlsplit(deps.google.oauth.redirect_uri).hostname or ""):
+        lines.append(
+            "⚠️ После входа откроется страница-предупреждение сервиса ngrok с кодом "
+            "ERR_NGROK_6024. Это не ошибка: нажми на ней <b>Visit Site</b>, и подключение "
+            "завершится."
+        )
+    lines += [
         "Если после входа браузер покажет, что страница не открывается, — скопируй адрес из "
         "адресной строки целиком и пришли его мне сообщением.",
         "<i>Письма я не читаю целиком: беру только отправителя, тему и короткий фрагмент. "
@@ -79,8 +88,17 @@ async def finish_google_connect(
     )
     user = await session.get(User, account.user_id)
     assert user is not None
-    await session.commit()
+    try:
+        await _announce_connected(deps, session, user, account)
+    except TelegramAPIError as exc:
+        # Вход уже состоялся и сохранён; не дошедшее сообщение не делает его неудачным.
+        log.warning("не удалось сообщить пользователю %s о подключении Google: %s", user.id, exc)
+    return user
 
+
+async def _announce_connected(
+    deps: Deps, session: AsyncSession, user: User, account: GoogleAccount
+) -> None:
     text = f"✅ Google подключён: <b>{esc(account.email or 'аккаунт')}</b>"
     granted = set(account.scopes.split())
     if granted and SCOPE_GMAIL not in granted:
@@ -88,7 +106,7 @@ async def finish_google_connect(
     if granted and SCOPE_CALENDAR not in granted:
         text += "\n⚠️ Доступ к календарю не выдан — повтори /connect и отметь оба разрешения."
         await deps.bot.send_message(user.id, text)
-        return user
+        return
     await deps.bot.send_message(user.id, text)
     try:
         await ask_calendar(deps, session, user, "work")
@@ -96,7 +114,6 @@ async def finish_google_connect(
         await deps.bot.send_message(
             user.id, f"Не удалось получить список календарей: {esc(exc)}\nПопробуй /calendars."
         )
-    return user
 
 
 async def ask_calendar(deps: Deps, session: AsyncSession, user: User, role: str) -> None:
@@ -215,5 +232,7 @@ async def on_redirect_pasted(
         await message.delete()
     try:
         await finish_google_connect(deps, session, state=state, code=code, expected_user_id=user.id)
+    except AlreadyConnected:
+        await message.answer("✅ Google уже подключён, повторять не нужно.")
     except AssistantError as exc:
         await message.answer(esc(exc))

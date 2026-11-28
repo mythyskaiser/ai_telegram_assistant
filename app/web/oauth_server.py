@@ -11,6 +11,7 @@ from aiohttp import web
 from app.bot.handlers.google import finish_google_connect
 from app.deps import Deps
 from app.errors import AssistantError
+from app.google.oauth import AlreadyConnected
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +52,9 @@ async def oauth_callback(request: web.Request) -> web.Response:
         try:
             await finish_google_connect(deps, session, state=state, code=code)
             await session.commit()
+        except AlreadyConnected:
+            # Страницу открыли повторно (обновление, возврат назад): вход уже выполнен.
+            await session.rollback()
         except AssistantError as exc:
             await session.rollback()
             return _page(deps, "Не получилось", str(exc), 400)
