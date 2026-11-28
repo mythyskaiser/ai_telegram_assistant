@@ -23,7 +23,7 @@ MAX_STORED_TOOL_RESULT = 4000
 MAX_NOTE_LENGTH = 1200
 BOT_NOTE_PREFIX = "(Бот сам прислал пользователю сообщение:"
 
-_TAG_RE = re.compile(r"</?[a-z]+>")
+_TAG_RE = re.compile(r"</?[a-z][^>]*>")
 
 
 async def append(session: AsyncSession, user_id: int, messages: list[dict[str, Any]]) -> None:

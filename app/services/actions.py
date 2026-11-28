@@ -55,7 +55,7 @@ async def pop(
 
 
 # Действия, которые подтверждаются кнопками «да / нет».
-CONFIRMABLE = ("delete_event", "day_plan")
+CONFIRMABLE = ("delete_event", "day_plan", "web_search")
 
 
 async def awaiting_reply(session: AsyncSession, user_id: int) -> PendingAction | None:

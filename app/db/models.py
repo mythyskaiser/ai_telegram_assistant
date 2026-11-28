@@ -247,3 +247,54 @@ class HabitLog(Base):
     habit_id: Mapped[int] = mapped_column(ForeignKey("habits.id", ondelete="CASCADE"), index=True)
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"))
     day: Mapped[dt.date] = mapped_column(Date)
+
+
+class Feedback(Base):
+    """Идея или замечание пользователя для разработчиков."""
+
+    __tablename__ = "feedback"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    text: Mapped[str] = mapped_column(Text)
+    # Кому и каким сообщением обращение доставлено: {"<id разработчика>": <id сообщения>}.
+    # По этой связке ответ разработчика находит автора.
+    deliveries: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    answered_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
+class WebSubscription(Base):
+    """Регулярная сводка из интернета: «каждый день в 19:00 сообщай цену…»."""
+
+    __tablename__ = "web_subscriptions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    query: Mapped[str] = mapped_column(Text)
+    time: Mapped[str] = mapped_column(String(5))  # местное время «ЧЧ:ММ»
+    repeat: Mapped[str] = mapped_column(String(16), default="daily")  # daily|weekdays|weekly
+    weekday: Mapped[int | None] = mapped_column()  # для weekly: 0 — понедельник
+    last_sent: Mapped[dt.date | None] = mapped_column(Date)
+    # Прошлый ответ: по нему в следующий раз видно, что изменилось.
+    last_answer: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
+class WebSearchLog(Base):
+    """Учёт платных поисков: для суточного лимита и чтобы видеть расходы."""
+
+    __tablename__ = "web_search_log"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    query: Mapped[str] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(String(16))  # button | subscription
+    cost: Mapped[float | None] = mapped_column()  # в рублях, если провайдер сообщил
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)

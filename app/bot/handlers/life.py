@@ -10,12 +10,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.bot import views
 from app.bot.formatting import esc, habit_label
 from app.bot.handlers.chat import process_text
-from app.bot.keyboards import BTN_HABITS, DateCb, EveningCb, FactCb, HabitCb
+from app.bot.keyboards import (
+    BTN_HABITS,
+    DateCb,
+    EveningCb,
+    FactCb,
+    HabitCb,
+    SubscriptionCb,
+)
 from app.bot.screens import send_evening_messages
 from app.bot.sending import drop_keyboard, edit_or_ignore
 from app.db.models import User
 from app.deps import Deps
-from app.services import dates, facts, habits
+from app.services import dates, facts, habits, web
 from app.services.users import now_for
 
 router = Router(name="life")
@@ -105,6 +112,29 @@ async def on_fact_forget(
     else:
         await drop_keyboard(query)
     await query.answer("Забыл" if removed else "Этого я уже не помню")
+
+
+# --- сводки из интернета ---
+
+
+@router.message(Command("subs"))
+async def cmd_subs(message: Message, deps: Deps, session: AsyncSession, user: User) -> None:
+    text, keyboard = await views.subscriptions_view(deps, session, user)
+    await message.answer(text, reply_markup=keyboard)
+
+
+@router.callback_query(SubscriptionCb.filter())
+async def on_subscription_delete(
+    query: CallbackQuery,
+    callback_data: SubscriptionCb,
+    deps: Deps,
+    session: AsyncSession,
+    user: User,
+) -> None:
+    removed = await web.unsubscribe(session, user.id, callback_data.subscription_id)
+    text, keyboard = await views.subscriptions_view(deps, session, user)
+    await edit_or_ignore(query, text, keyboard)
+    await query.answer("Подписка удалена" if removed else "Этой подписки уже нет")
 
 
 # --- вечер ---

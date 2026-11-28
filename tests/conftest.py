@@ -29,6 +29,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.base import BaseSession
 from aiogram.methods import TelegramMethod
 from aiogram.types import Chat, Message
+from aiogram.types import File as TgFile
 from aiogram.types import User as TgUser
 
 from app.bot.dispatcher import build_dispatcher
@@ -40,12 +41,15 @@ from app.google.gateway import GoogleGateway
 from app.google.oauth import SCOPES, GoogleOAuth, TokenCipher
 from app.llm.agent import Agent
 from app.llm.tools import registry
+from app.llm.tools.registry import ToolLimits
+from app.llm.websearch import WebSearch
 from app.timeutils import utcnow
 from app.weather import WeatherService
 from tests.fake_google import FakeGoogle
 from tests.fake_weather import FakeWeather, fake_internet
 
 USER_ID = 1001
+ADMIN_ID = 9001  # разработчик, которому приходят идеи пользователей
 TZ = "Asia/Tokyo"
 
 
@@ -58,6 +62,7 @@ class FakeTelegram(BaseSession):
     def __init__(self) -> None:
         super().__init__()
         self.calls: list[TelegramMethod[Any]] = []
+        self.files: dict[str, bytes] = {}  # содержимое файлов по file_id — для скачивания
         self._ids = itertools.count(5000)
 
     async def close(self) -> None:
@@ -75,10 +80,16 @@ class FakeTelegram(BaseSession):
             )
         if name == "GetMe":
             return TgUser(id=42, is_bot=True, first_name="Bot", username="test_bot")
+        if name == "GetFile":
+            file_id = method.file_id  # type: ignore[attr-defined]
+            return TgFile(file_id=file_id, file_unique_id=file_id, file_path=file_id)
         return True
 
-    async def stream_content(self, *args: Any, **kwargs: Any) -> AsyncIterator[bytes]:
-        yield b""
+    async def stream_content(self, url: str, *args: Any, **kwargs: Any) -> AsyncIterator[bytes]:
+        yield self.files.get(url.rsplit("/", 1)[-1], b"")
+
+    def sent_to(self, chat_id: int) -> list[Any]:
+        return [c for c in self.of("SendMessage") if c.chat_id == chat_id]
 
     def of(self, name: str) -> list[Any]:
         return [call for call in self.calls if type(call).__name__ == name]
@@ -119,8 +130,55 @@ class UpdateFactory:
             **extra,
         }
 
-    async def text(self, text: str, user_id: int = USER_ID) -> None:
-        await self._feed({"message": self._message(user_id, text=text)})
+    async def text(
+        self,
+        text: str,
+        user_id: int = USER_ID,
+        *,
+        reply_to: int | None = None,
+        reply_to_text: str = "…",
+    ) -> None:
+        """Текстовое сообщение; `reply_to` — id сообщения бота, на которое это ответ."""
+        extra: dict[str, Any] = {"text": text}
+        if reply_to is not None:
+            extra["reply_to_message"] = {
+                "message_id": reply_to,
+                "date": int(utcnow().timestamp()),
+                "chat": {"id": user_id, "type": "private"},
+                "from": {"id": 42, "is_bot": True, "first_name": "Bot"},
+                "text": reply_to_text,
+            }
+        await self._feed({"message": self._message(user_id, **extra)})
+
+    async def photo(
+        self, file_id: str = "photo1", caption: str | None = None, *, album: str | None = None
+    ) -> None:
+        sizes = [
+            {"file_id": f"{file_id}-small", "file_unique_id": "s", "width": 90, "height": 90},
+            {"file_id": file_id, "file_unique_id": "b", "width": 1280, "height": 960},
+        ]
+        extra: dict[str, Any] = {"photo": sizes}
+        if caption:
+            extra["caption"] = caption
+        if album:
+            extra["media_group_id"] = album
+        await self._feed({"message": self._message(USER_ID, **extra)})
+
+    async def document(
+        self,
+        file_id: str,
+        name: str,
+        caption: str | None = None,
+        *,
+        mime: str | None = None,
+        size: int = 1000,
+    ) -> None:
+        document = {"file_id": file_id, "file_unique_id": file_id, "file_name": name}
+        document |= {"file_size": size} | ({"mime_type": mime} if mime else {})
+        extra: dict[str, Any] = {"document": document}
+        if caption:
+            extra["caption"] = caption
+        await self._feed({"message": self._message(USER_ID, **extra)})
 
     async def voice(self, duration: int = 3, user_id: int = USER_ID) -> None:
         voice = {"file_id": "f1", "file_unique_id": "u1", "duration": duration, "file_size": 1000}
@@ -211,6 +269,34 @@ class FakeLLM:
         ]
 
 
+class FakeSearch:
+    """Подменяет модель с поиском в интернете: отвечает заданным текстом с источниками."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.answer = "Новый Samsung Galaxy S22 Ultra стоит от 57 990 ₽ [1], б/у — от 26 990 ₽ [2]."
+        self.sources = [
+            ("DNS", "https://www.dns-shop.ru/product/s22-ultra/"),
+            ("Авито", "https://www.avito.ru/s22-ultra"),
+        ]
+        self.cost: float | None = 0.19
+        self.error: Exception | None = None
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    async def _create(self, **kwargs: Any) -> Any:
+        self.requests.append(copy.deepcopy(kwargs))
+        if self.error is not None:
+            raise self.error
+        annotations = [
+            SimpleNamespace(type="url_citation", url_citation=SimpleNamespace(title=title, url=url))
+            for title, url in self.sources
+        ]
+        message = SimpleNamespace(content=self.answer, annotations=annotations)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=message)], usage=SimpleNamespace(cost=self.cost)
+        )
+
+
 # --- фикстуры ---
 
 _SHARED_DEPS: Deps | None = None
@@ -226,6 +312,7 @@ def settings(tmp_path: Any) -> Settings:
         google_client_id="client-id",
         google_client_secret="client-secret",
         stt_backend="none",
+        admin_user_ids=[ADMIN_ID],
     )
 
 
@@ -250,12 +337,18 @@ def weather() -> FakeWeather:
 
 
 @pytest.fixture
+def search() -> FakeSearch:
+    return FakeSearch()
+
+
+@pytest.fixture
 async def deps(
     settings: Settings,
     telegram: FakeTelegram,
     llm: FakeLLM,
     google: FakeGoogle,
     weather: FakeWeather,
+    search: FakeSearch,
 ) -> AsyncIterator[Deps]:
     """Зависимости приложения с подменёнными внешними сервисами.
 
@@ -281,11 +374,20 @@ async def deps(
     )
     weather_service = WeatherService(http)
     agent = Agent(  # type: ignore[arg-type]
-        llm, model="test-model", registry=registry, google=gateway, weather=weather_service
+        llm,
+        model="test-model",
+        registry=registry,
+        google=gateway,
+        weather=weather_service,
+        limits=ToolLimits(
+            web_search_enabled=settings.web_search_enabled,
+            web_subscription_limit=settings.web_subscription_limit,
+        ),
     )
     fresh = Deps(
         settings=settings, db=db, bot=bot, http=http, google=gateway, weather=weather_service,
         agent=agent, bot_username="test_bot",
+        web=WebSearch(search, model="perplexity/sonar"),  # type: ignore[arg-type]
     )  # fmt: skip
     if _SHARED_DEPS is None:
         _SHARED_DEPS = fresh

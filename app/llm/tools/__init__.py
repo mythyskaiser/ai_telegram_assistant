@@ -23,6 +23,8 @@ from . import (  # noqa: F401  isort: skip
     planning,
     alarms,
     settings,
+    web,
+    feedback,
 )
 
 __all__ = ["Confirmation", "ToolContext", "ToolRegistry", "registry"]

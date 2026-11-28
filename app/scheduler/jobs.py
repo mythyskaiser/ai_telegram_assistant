@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import logging
 
@@ -15,11 +16,11 @@ from app.bot import views
 from app.bot.keyboards import fired_alarm_keyboard, habit_reminder_keyboard
 from app.bot.screens import send_evening_messages
 from app.bot.sending import send_html
-from app.db.models import GoogleAccount, Habit, OAuthState, Reminder, User
+from app.db.models import GoogleAccount, Habit, OAuthState, Reminder, User, WebSubscription
 from app.deps import Deps
 from app.errors import AssistantError
 from app.google.oauth import STATE_TTL
-from app.services import actions, habits, history, lists, reminders
+from app.services import actions, habits, history, lists, reminders, web
 from app.services.users import in_quiet_hours, now_for, tz_of
 from app.timeutils import UTC, fmt_datetime_relative, fmt_time, parse_hhmm, utcnow
 
@@ -49,6 +50,9 @@ def build_scheduler(deps: Deps) -> AsyncIOScheduler:
     scheduler.add_job(remind_habits, "cron", second=40, args=[deps], id="habits")
     scheduler.add_job(
         check_important_mail, "cron", minute="*/15", second=50, args=[deps], id="mail_alerts"
+    )
+    scheduler.add_job(
+        send_web_subscriptions, "cron", second=55, args=[deps], id="web_subscriptions"
     )
     scheduler.add_job(cleanup, "cron", minute=47, args=[deps], id="cleanup")
     return scheduler
@@ -354,6 +358,51 @@ async def _alert_user_about_mail(deps: Deps, session: AsyncSession, user: User) 
     return 1
 
 
+# --- сводки из интернета ---
+
+
+async def send_web_subscriptions(deps: Deps) -> int:
+    """Присылает сводки из интернета по подпискам, время которых наступило."""
+    if deps.web is None or not deps.settings.web_search_enabled:
+        return 0
+    sent = 0
+    async with deps.db.session() as session:
+        for item in (await session.scalars(select(WebSubscription))).all():
+            user = await session.get(User, item.user_id)
+            if user is None:
+                continue
+            now = now_for(user)
+            if not web.is_day_for(item, now.date()) or not _is_due(now, item.time, item.last_sent):
+                continue
+            # Отметка до поиска: при сбое сводка пропускается, а не оплачивается повторно.
+            item.last_sent = now.date()
+            await session.commit()
+            try:
+                answer = await deps.web.ask(item.query, now=now, previous=item.last_answer)
+                # Поиск уже оплачен — он учитывается, даже если сообщение потом не дойдёт.
+                await web.log_search(session, user.id, item.query, "subscription", answer.cost)
+                item.last_answer = answer.text
+                await session.commit()
+                text = fmt.format_web_answer(item.query, answer)
+                await send_html(deps.bot, user.id, text)
+                await history.note_bot_message(session, user.id, text)
+                sent += 1
+            except TelegramForbiddenError:
+                await session.delete(item)
+            except AssistantError as exc:
+                log.warning("сводка %s не получена: %s", item.id, exc)
+                with contextlib.suppress(TelegramAPIError):
+                    await send_html(
+                        deps.bot,
+                        user.id,
+                        f"🔎 Не получилось собрать сводку «{fmt.esc(item.query)}»: {fmt.esc(exc)}",
+                    )
+            except Exception:
+                log.exception("ошибка при отправке сводки %s", item.id)
+            await session.commit()
+    return sent
+
+
 # --- уборка ---
 
 
@@ -365,5 +414,6 @@ async def cleanup(deps: Deps) -> None:
         await reminders.purge_old(session, now - dt.timedelta(days=14))
         await lists.purge_old_done(session, now - dt.timedelta(days=30))
         await actions.purge_old(session)
+        await web.purge_old_log(session, now - dt.timedelta(days=90))
         await session.execute(delete(OAuthState).where(OAuthState.created_at < now - STATE_TTL))
         await session.commit()

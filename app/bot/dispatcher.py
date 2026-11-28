@@ -13,6 +13,8 @@ from app.bot.handlers import (
     alarms,
     chat,
     confirm,
+    feedback,
+    files,
     google,
     life,
     lists,
@@ -37,7 +39,9 @@ COMMANDS = [
     BotCommand(command="notes", description="Заметки"),
     BotCommand(command="me", description="Что я о тебе помню"),
     BotCommand(command="evening", description="Итоги дня и планы на завтра"),
+    BotCommand(command="subs", description="Сводки из интернета"),
     BotCommand(command="settings", description="Настройки"),
+    BotCommand(command="idea", description="Идея для разработчиков"),
     BotCommand(command="connect", description="Подключить Google"),
     BotCommand(command="help", description="Что я умею"),
 ]
@@ -52,9 +56,11 @@ _private.include_routers(
     lists.router,
     alarms.router,
     life.router,
+    feedback.router,
     google.router,
     settings.router,
     confirm.router,
+    files.router,
     chat.router,
 )
 

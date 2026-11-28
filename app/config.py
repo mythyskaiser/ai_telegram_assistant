@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     bot_token: SecretStr
     # Пустой список — бот открыт для всех. Иначе отвечает только перечисленным Telegram ID.
     allowed_user_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
+    # Telegram ID разработчиков: им приходят идеи пользователей, они могут на них отвечать.
+    admin_user_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
     # Адрес своего сервера Bot API, если он используется вместо api.telegram.org.
     telegram_api_url: str = ""
 
@@ -30,6 +32,16 @@ class Settings(BaseSettings):
     llm_max_tool_rounds: int = 6
     history_max_messages: int = 30
     history_max_age_minutes: int = 180
+
+    # --- Поиск в интернете (платный: каждый запрос оплачивается с баланса LLM_API_KEY) ---
+    web_search_enabled: bool = True
+    # Модель со встроенным поиском. Для остальных моделей включается поисковый плагин
+    # RouterAI, который на порядок дороже (около 2,2 ₽ за запрос против 0,2 ₽).
+    web_search_model: str = "perplexity/sonar"
+    # Сколько поисков по кнопке пользователь может сделать за сутки.
+    web_search_daily_limit: int = 10
+    # Сколько подписок на ежедневные сводки из интернета может быть у пользователя.
+    web_subscription_limit: int = 3
 
     # --- Google (календари и Gmail). Без client_id интеграция выключена. ---
     google_client_id: str = ""
@@ -56,7 +68,7 @@ class Settings(BaseSettings):
 
     log_level: str = "INFO"
 
-    @field_validator("allowed_user_ids", mode="before")
+    @field_validator("allowed_user_ids", "admin_user_ids", mode="before")
     @classmethod
     def _split_ids(cls, value: object) -> object:
         if isinstance(value, str):

@@ -870,7 +870,7 @@ def test_tool_count_and_schema_size() -> None:
     from app.llm.tools import registry
 
     schemas = registry.schemas()
-    assert len(schemas) == 34
+    assert len(schemas) == 39
     # Список открывает инструмент чтения: с изменяющим в начале модель делала лишние вызовы.
     assert schemas[0]["function"]["name"] == "get_calendar_events"
     assert len(json.dumps(schemas, ensure_ascii=False)) < 28_000

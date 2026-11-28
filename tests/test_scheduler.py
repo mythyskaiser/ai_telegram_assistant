@@ -211,5 +211,6 @@ async def test_cleanup_removes_stale_rows(deps: Deps, user: User) -> None:
 def test_scheduler_has_all_jobs(deps: Deps) -> None:
     scheduler = jobs.build_scheduler(deps)
     assert {job.id for job in scheduler.get_jobs()} == {
-        "reminders", "calendar_scan", "morning", "evening", "habits", "mail_alerts", "cleanup",
+        "reminders", "calendar_scan", "morning", "evening", "habits", "mail_alerts",
+        "web_subscriptions", "cleanup",
     }  # fmt: skip

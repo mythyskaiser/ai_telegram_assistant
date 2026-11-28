@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -14,9 +15,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import User
 from app.errors import LLMError
+from app.files import Attachment
 from app.google.gateway import GoogleGateway
 from app.llm.prompts import build_system_prompt
-from app.llm.tools.registry import Confirmation, SavedFact, ToolContext, ToolRegistry
+from app.llm.tools.registry import (
+    Confirmation,
+    SavedFact,
+    ToolContext,
+    ToolLimits,
+    ToolRegistry,
+)
 from app.services import facts, history
 from app.services.users import now_for
 from app.weather import WeatherService
@@ -36,7 +44,33 @@ class AgentReply:
     saved_facts: list[SavedFact] = field(default_factory=list)
     # Готовые экраны бота, которые нужно прислать вслед за ответом.
     screens: list[str] = field(default_factory=list)
+    # Обращения к разработчикам, которые нужно переслать им.
+    feedback_ids: list[int] = field(default_factory=list)
     tools_used: list[str] = field(default_factory=list)
+
+
+NO_CAPTION = (
+    "Пользователь прислал это без пояснений. Коротко скажи, что здесь, и предложи, что с этим "
+    "можно сделать: добавить в календарь, в список дел или покупок, запомнить. Ничего не "
+    "меняй, пока он не попросит."
+)
+
+
+def user_content(text: str, attachments: Sequence[Attachment]) -> str | list[dict[str, Any]]:
+    """Реплика пользователя для модели: текст и, если есть, части с изображениями и файлами."""
+    if not attachments:
+        return text
+    blocks = [text.strip() or NO_CAPTION]
+    blocks += [doc for a in attachments if (doc := a.as_text())]
+    parts: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(blocks)}]
+    parts += [part for a in attachments if (part := a.content_part())]
+    # Если всё содержимое текстовое, отправляем обычную строку: так поймёт любая модель.
+    return parts if len(parts) > 1 else parts[0]["text"]
+
+
+def user_text_for_history(text: str, attachments: Sequence[Attachment]) -> str:
+    notes = [a.history_note() for a in attachments]
+    return "\n\n".join([text.strip(), *notes]).strip() if notes else text
 
 
 def create_llm_client(*, base_url: str, api_key: str, timeout: float) -> AsyncOpenAI:
@@ -53,6 +87,7 @@ class Agent:
         registry: ToolRegistry,
         google: GoogleGateway,
         weather: WeatherService,
+        limits: ToolLimits | None = None,
         max_tool_rounds: int = 6,
         request_timeout: float = 45.0,
         history_max_messages: int = 30,
@@ -63,14 +98,30 @@ class Agent:
         self._registry = registry
         self._google = google
         self._weather = weather
+        self._limits = limits or ToolLimits()
         self._max_tool_rounds = max_tool_rounds
         self._request_timeout = request_timeout
         self._history_max_messages = history_max_messages
         self._history_max_age = history_max_age
 
-    async def run(self, session: AsyncSession, user: User, text: str) -> AgentReply:
-        """Обрабатывает одну реплику пользователя и возвращает ответ ассистента."""
-        ctx = ToolContext(session=session, user=user, google=self._google, weather=self._weather)
+    async def run(
+        self,
+        session: AsyncSession,
+        user: User,
+        text: str,
+        attachments: Sequence[Attachment] = (),
+    ) -> AgentReply:
+        """Обрабатывает одну реплику пользователя и возвращает ответ ассистента.
+
+        `attachments` — присланные вместе с репликой фото и документы.
+        """
+        ctx = ToolContext(
+            session=session,
+            user=user,
+            google=self._google,
+            weather=self._weather,
+            limits=self._limits,
+        )
         account = await self._google.account(session, user.id)
         system = build_system_prompt(
             user,
@@ -85,8 +136,13 @@ class Agent:
             max_messages=self._history_max_messages,
             max_age=self._history_max_age,
         )
-        turn: list[dict[str, Any]] = [{"role": "user", "content": text}]
-        messages = [{"role": "system", "content": system}, *past, *turn]
+        # В модель реплика уходит вместе с вложениями, а в историю — только текстом: картинки
+        # и длинные документы в БД не хранятся.
+        turn: list[dict[str, Any]] = [
+            {"role": "user", "content": user_text_for_history(text, attachments)}
+        ]
+        request = {"role": "user", "content": user_content(text, attachments)}
+        messages = [{"role": "system", "content": system}, *past, request]
         tools = self._registry.schemas()
         tools_used: list[str] = []
         # Чтение истории завершено; не держим транзакцию открытой, пока отвечает LLM.
@@ -148,6 +204,7 @@ class Agent:
             confirmations=ctx.confirmations,
             saved_facts=ctx.saved_facts,
             screens=ctx.screens,
+            feedback_ids=ctx.feedback_ids,
             tools_used=tools_used,
         )
 

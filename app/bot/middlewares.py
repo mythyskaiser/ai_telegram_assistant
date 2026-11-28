@@ -37,9 +37,11 @@ class ContextMiddleware(BaseMiddleware):
         if tg_user is None or tg_user.is_bot:
             return None
 
-        allowed = self._deps.settings.allowed_user_ids
-        if allowed and tg_user.id not in allowed:
-            await _deny(event)
+        settings = self._deps.settings
+        allowed = settings.allowed_user_ids
+        # Разработчики проходят всегда: иначе они не смогли бы отвечать на идеи пользователей.
+        if allowed and tg_user.id not in allowed and tg_user.id not in settings.admin_user_ids:
+            await _deny(event, tg_user.id)
             return None
 
         async with self._deps.db.session() as session:
@@ -63,10 +65,11 @@ class ContextMiddleware(BaseMiddleware):
             return result
 
 
-async def _deny(event: TelegramObject) -> None:
+async def _deny(event: TelegramObject, user_id: int) -> None:
     if not isinstance(event, Update):
         return
     if isinstance(event.message, Message):
-        await event.message.answer(ACCESS_DENIED)
+        # С ID владельцу бота проще добавить человека в список приглашённых.
+        await event.message.answer(f"{ACCESS_DENIED}\n\nТвой Telegram ID: <code>{user_id}</code>")
     elif isinstance(event.callback_query, CallbackQuery):
         await event.callback_query.answer(ACCESS_DENIED, show_alert=True)

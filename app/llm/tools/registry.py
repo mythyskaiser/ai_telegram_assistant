@@ -65,6 +65,14 @@ class SavedFact:
     text: str
 
 
+@dataclass(frozen=True)
+class ToolLimits:
+    """Ограничения, заданные владельцем бота в настройках."""
+
+    web_search_enabled: bool = True
+    web_subscription_limit: int = 3
+
+
 @dataclass
 class ToolContext:
     """Всё, что нужно инструменту для работы от имени пользователя."""
@@ -73,11 +81,14 @@ class ToolContext:
     user: User
     google: GoogleGateway
     weather: WeatherService
+    limits: ToolLimits = field(default_factory=ToolLimits)
     confirmations: list[Confirmation] = field(default_factory=list)
     saved_facts: list[SavedFact] = field(default_factory=list)
     # Экраны, которые бот пришлёт после ответа, и просьба забыть текущий разговор.
     screens: list[str] = field(default_factory=list)
     forget_conversation: bool = False
+    # Обращения к разработчикам, которые бот перешлёт им после ответа.
+    feedback_ids: list[int] = field(default_factory=list)
 
     @property
     def tz(self) -> ZoneInfo:

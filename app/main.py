@@ -24,6 +24,8 @@ from app.google.gateway import GoogleGateway
 from app.google.oauth import GoogleOAuth, TokenCipher
 from app.llm.agent import Agent, create_llm_client
 from app.llm.tools import registry
+from app.llm.tools.registry import ToolLimits
+from app.llm.websearch import WebSearch
 from app.scheduler.jobs import build_scheduler
 from app.stt.transcriber import Transcriber, build_transcriber
 from app.weather import WeatherService
@@ -46,16 +48,21 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
     )
     google = GoogleGateway(oauth, http)
     weather = WeatherService(http)
+    client = create_llm_client(
+        base_url=settings.llm_base_url,
+        api_key=settings.llm_api_key.get_secret_value(),
+        timeout=settings.llm_timeout,
+    )
     agent = Agent(
-        create_llm_client(
-            base_url=settings.llm_base_url,
-            api_key=settings.llm_api_key.get_secret_value(),
-            timeout=settings.llm_timeout,
-        ),
+        client,
         model=settings.llm_model,
         registry=registry,
         google=google,
         weather=weather,
+        limits=ToolLimits(
+            web_search_enabled=settings.web_search_enabled,
+            web_subscription_limit=settings.web_subscription_limit,
+        ),
         max_tool_rounds=settings.llm_max_tool_rounds,
         request_timeout=settings.llm_timeout,
         history_max_messages=settings.history_max_messages,
@@ -70,6 +77,9 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         weather=weather,
         agent=agent,
         stt=build_transcriber(settings),
+        web=WebSearch(client, model=settings.web_search_model, timeout=settings.llm_timeout)
+        if settings.web_search_enabled
+        else None,
     )
 
 
@@ -80,7 +90,8 @@ def build_bot(settings: Settings) -> Bot:
     return Bot(
         settings.bot_token.get_secret_value(),
         session=session,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+        # Предпросмотр ссылок выключен: под ответами из интернета он занимал бы пол-экрана.
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True),
     )
 
 
@@ -140,6 +151,12 @@ async def run(settings: Settings | None = None, *, handle_signals: bool = True) 
                 web_runner = await start_web_server(deps)
             else:
                 log.warning("GOOGLE_CLIENT_ID не задан: календари и почта отключены")
+
+            if not settings.admin_user_ids:
+                log.warning(
+                    "ADMIN_USER_IDS не задан: идеи пользователей сохраняются, но никому не "
+                    "пересылаются. Свой Telegram ID можно узнать командой /id"
+                )
 
             scheduler = build_scheduler(deps)
             scheduler.start()

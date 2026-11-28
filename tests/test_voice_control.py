@@ -57,6 +57,22 @@ def test_parse_yes_no(text: str, expected: bool | None) -> None:
     assert parse_yes_no(text) is expected
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("посмотри", True), ("Да, посмотри", True), ("давай, поищи", True), ("найди", True),
+        ("да", True), ("не надо", False), ("нет", False),
+        # «Отмени» — не согласие искать, а «найди рецепт» — уже новая просьба.
+        ("да, отмени", None), ("найди рецепт борща", None),
+    ],
+)  # fmt: skip
+def test_parse_reply_to_a_search_offer(text: str, expected: bool | None) -> None:
+    assert parse_yes_no(text, searching=True) is expected
+    if expected is True and "да" not in text.lower():
+        # Вне разговора о поиске «посмотри» согласием не считается.
+        assert parse_yes_no(text) is None
+
+
 async def ask_to_cancel(tg: UpdateFactory, llm: FakeLLM, event_id: str) -> None:
     llm.call(("delete_calendar_event", {"calendar": "work", "event_id": event_id})).say(
         "Подтверди кнопкой или ответь «да»"

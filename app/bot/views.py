@@ -21,13 +21,14 @@ from app.bot.keyboards import (
     habits_keyboard,
     list_keyboard,
     settings_keyboard,
+    subscriptions_keyboard,
     tomorrow_keyboard,
 )
 from app.db.models import TodoItem, User
 from app.deps import Deps
 from app.errors import AssistantError
 from app.google.calendar import CALENDAR_EMOJI
-from app.services import dates, facts, habits, lists, notes, reminders
+from app.services import dates, facts, habits, lists, notes, reminders, web
 from app.services.lists import ListKind
 from app.services.users import now_for, quiet_hours_text, schedule_conflicts, tz_of
 from app.timeutils import day_bounds, fmt_date, fmt_time, tz_offset
@@ -338,6 +339,12 @@ async def dates_view(session: AsyncSession, user: User) -> Screen:
 async def facts_view(session: AsyncSession, user: User) -> Screen:
     known = await facts.list_all(session, user.id)
     return fmt.format_facts(known), facts_keyboard(known)
+
+
+async def subscriptions_view(deps: Deps, session: AsyncSession, user: User) -> Screen:
+    items = await web.list_subscriptions(session, user.id)
+    text = fmt.format_subscriptions(items, deps.settings.web_subscription_limit)
+    return text, subscriptions_keyboard(items)
 
 
 async def settings_view(

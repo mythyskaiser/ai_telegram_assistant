@@ -1,4 +1,4 @@
-"""Подтверждение действий кнопками: отмена события календаря и применение плана дня."""
+"""Подтверждение действий кнопками: отмена события, план дня, поиск в интернете."""
 
 from __future__ import annotations
 
@@ -8,15 +8,17 @@ from collections.abc import Awaitable, Callable
 
 from aiogram import Router
 from aiogram.types import CallbackQuery, Message
+from aiogram.utils.chat_action import ChatActionSender
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.bot.formatting import esc
+from app.bot.formatting import esc, format_web_answer
 from app.bot.keyboards import ConfirmCb
 from app.bot.sending import drop_keyboard, edit_or_ignore
 from app.db.models import PendingAction, User
 from app.deps import Deps
 from app.errors import AssistantError
-from app.services import actions, history
+from app.services import actions, history, web
+from app.services.users import now_for
 
 router = Router(name="confirm")
 
@@ -27,6 +29,10 @@ _YES_WORDS = _YES_FIRST | {
     "пожалуйста", "отменяй", "отмени", "удаляй", "удали", "применяй", "примени", "применить",
     "ставь", "поставь", "согласен", "согласна", "верно",
 }  # fmt: skip
+# На предложение поискать в интернете отвечают и просто «посмотри». А слова отмены согласием
+# на поиск не считаются: «да, отмени» — не просьба искать.
+_SEARCH_WORDS = {"посмотри", "поищи", "ищи", "найди", "смотри", "глянь", "погугли"}
+_CANCEL_WORDS = {"отменяй", "отмени", "удаляй", "удали"}
 _NO_FIRST = {"нет", "не", "неа", "отмена", "стоп", "оставь"}
 _NO_WORDS = _NO_FIRST | {"надо", "нужно", "стоит", "спасибо", "пока", "как", "есть", "ничего"}
 
@@ -44,30 +50,36 @@ async def on_confirm(
         await drop_keyboard(query)
         await query.answer("Запрос устарел. Попроси меня ещё раз.", show_alert=True)
         return
+    # На нажатие отвечаем сразу: поиск в интернете идёт секунды, а Telegram ждёт недолго.
+    await query.answer()
+    if action.kind == "web_search" and callback_data.ok:
+        await edit_or_ignore(query, "🔎 Ищу в интернете…")
     try:
         message, outcome = await _HANDLERS[action.kind](
             action, callback_data.ok, deps, session, user
         )
     except AssistantError as exc:
         await edit_or_ignore(query, f"⚠️ Не получилось: {esc(exc)}")
-        await query.answer()
         return
     await edit_or_ignore(query, message)
     # Итог попадает в историю, чтобы модель в следующих репликах знала, чем всё закончилось.
     await history.append(session, user.id, [{"role": "assistant", "content": f"({outcome})"}])
-    await query.answer()
 
 
-def parse_yes_no(text: str) -> bool | None:
+def parse_yes_no(text: str, *, searching: bool = False) -> bool | None:
     """Распознаёт короткий однозначный ответ: True — «да», False — «нет», None — что-то иное.
 
     Длинные и смешанные фразы («да, и ещё добавь молоко») сюда не попадают: их разбирает
-    модель, а подтверждение остаётся за кнопкой.
+    модель, а подтверждение остаётся за кнопкой. `searching` — вопрос был о поиске в интернете.
     """
     words = _WORD_RE.findall(text.lower().replace("ё", "е"))
     if not words or len(words) > MAX_REPLY_WORDS:
         return None
-    if words[0] in _YES_FIRST and all(word in _YES_WORDS for word in words):
+    yes_first, yes_words = _YES_FIRST, _YES_WORDS
+    if searching:
+        yes_first = _YES_FIRST | _SEARCH_WORDS
+        yes_words = (_YES_WORDS | _SEARCH_WORDS) - _CANCEL_WORDS
+    if words[0] in yes_first and all(word in yes_words for word in words):
         return True
     if words[0] in _NO_FIRST and all(word in _NO_WORDS for word in words):
         return False
@@ -82,17 +94,21 @@ async def confirm_by_words(
     Нужно для голоса: кнопку словами не нажать. Возвращает True, если ответ обработан здесь
     и передавать его модели не нужно.
     """
-    decision = parse_yes_no(text)
-    if decision is None:
+    if len(text.split()) > MAX_REPLY_WORDS:
         return False
     waiting = await actions.awaiting_reply(session, user.id)
     if waiting is None:
         return False
+    decision = parse_yes_no(text, searching=waiting.kind == "web_search")
+    if decision is None:
+        return False
     action = await actions.pop(session, waiting.id, user.id)
     if action is None:
         return False
+    assert message.bot is not None
     try:
-        answer, outcome = await _HANDLERS[action.kind](action, decision, deps, session, user)
+        async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
+            answer, outcome = await _HANDLERS[action.kind](action, decision, deps, session, user)
     except AssistantError as exc:
         await message.answer(f"⚠️ Не получилось: {esc(exc)}")
         return True
@@ -148,7 +164,33 @@ async def _apply_day_plan(
     )
 
 
+async def _web_search(
+    action: PendingAction, ok: bool, deps: Deps, session: AsyncSession, user: User
+) -> tuple[str, str]:
+    """Платный поиск в интернете: выполняется только после явного согласия пользователя."""
+    question: str = action.payload["query"]
+    if not ok:
+        return (
+            "👌 Хорошо, искать не буду.",
+            f"Пользователь отказался от поиска в интернете по запросу «{question}».",
+        )
+    settings = deps.settings
+    if deps.web is None or not settings.web_search_enabled:
+        raise AssistantError("поиск в интернете на этом боте выключен")
+    if await web.searches_last_day(session, user.id) >= settings.web_search_daily_limit:
+        raise AssistantError(
+            f"на сегодня поиски закончились — не больше {settings.web_search_daily_limit} в сутки"
+        )
+    answer = await deps.web.ask(question, now=now_for(user))
+    await web.log_search(session, user.id, question, "button", answer.cost)
+    return (
+        format_web_answer(question, answer),
+        f"Пользователь попросил посмотреть в интернете «{question}». Найдено: {answer.text}",
+    )
+
+
 _HANDLERS: dict[str, Callable[..., Awaitable[tuple[str, str]]]] = {
     "delete_event": _delete_event,
     "day_plan": _apply_day_plan,
+    "web_search": _web_search,
 }

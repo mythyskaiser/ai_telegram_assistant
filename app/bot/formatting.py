@@ -8,13 +8,15 @@ import re
 from collections.abc import Sequence
 from zoneinfo import ZoneInfo
 
-from app.db.models import Note, Reminder, ShoppingItem, UserFact
+from app.db.models import Note, Reminder, ShoppingItem, UserFact, WebSubscription
 from app.google.calendar import CALENDAR_EMOJI, CalendarEvent
 from app.google.gmail import EmailMeta
+from app.llm.websearch import WebAnswer
 from app.services.dates import Upcoming
 from app.services.habits import HabitState
 from app.services.lists import Item, ListKind
 from app.services.reminders import REPEAT_LABELS
+from app.services.web import REPEAT_LABELS as WEB_REPEAT_LABELS
 from app.timeutils import (
     MONTHS_GEN,
     fmt_date,
@@ -298,4 +300,34 @@ def format_facts(facts: Sequence[UserFact]) -> str:
     lines = ["🧠 <b>Что я о тебе помню</b>", ""]
     lines += [f"• {esc(fact.text)}" for fact in facts]
     lines += ["", "<i>Нажми на кнопку, чтобы я это забыл.</i>"]
+    return "\n".join(lines)
+
+
+# --- поиск в интернете ---
+
+
+def format_web_answer(question: str, answer: WebAnswer) -> str:
+    """Ответ из интернета: вопрос, сам ответ и ссылки на источники."""
+    text = f"🔎 <b>{esc(question)}</b>\n\n{render_llm_text(answer.text)}"
+    if answer.sources:
+        links = " · ".join(
+            f'<a href="{html.escape(source.url, quote=True)}">{esc(source.domain)}</a>'
+            for source in answer.sources
+        )
+        text += f"\n\n🔗 {links}"
+    return text
+
+
+def format_subscriptions(items: Sequence[WebSubscription], limit: int) -> str:
+    if not items:
+        return (
+            "🔎 Подписок на сводки из интернета пока нет.\n\n"
+            "Напиши, например: «каждый день в 19:00 сообщай цену Samsung S22 Ultra» или "
+            "«по будням в 9:00 присылай курс доллара»."
+        )
+    lines = ["🔎 <b>Сводки из интернета</b>", ""]
+    for item in items:
+        repeat = WEB_REPEAT_LABELS.get(item.repeat, item.repeat)
+        lines.append(f"• {item.time}, {repeat} — {esc(item.query)}")
+    lines += ["", f"<i>Нажми на кнопку, чтобы удалить. Всего можно до {limit}.</i>"]
     return "\n".join(lines)

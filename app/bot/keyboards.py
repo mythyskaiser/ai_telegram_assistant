@@ -16,7 +16,7 @@ from aiogram.types import (
 )
 
 from app.bot.formatting import alarm_line, habit_label, item_label
-from app.db.models import Reminder, User, UserFact
+from app.db.models import Reminder, User, UserFact, WebSubscription
 from app.services.dates import Upcoming
 from app.services.habits import HabitState
 from app.services.lists import Item, ListKind
@@ -29,6 +29,7 @@ BTN_TODO = "✅ Дела"
 BTN_ALARMS = "⏰ Будильники"
 BTN_HABITS = "🔥 Привычки"
 BTN_SETTINGS = "⚙️ Настройки"
+BTN_IDEA = "💡 Идея для разработчиков"
 
 MAX_LIST_BUTTONS = 40
 MAX_BUTTON_TEXT = 40
@@ -75,6 +76,10 @@ class DateCb(CallbackData, prefix="dt"):
     date_id: int
 
 
+class SubscriptionCb(CallbackData, prefix="ws"):
+    subscription_id: int
+
+
 class EveningCb(CallbackData, prefix="ev"):
     action: str  # habits | move | plan
 
@@ -86,6 +91,7 @@ def main_menu() -> ReplyKeyboardMarkup:
             [KeyboardButton(text=BTN_MAIL), KeyboardButton(text=BTN_SHOP)],
             [KeyboardButton(text=BTN_TODO), KeyboardButton(text=BTN_ALARMS)],
             [KeyboardButton(text=BTN_HABITS), KeyboardButton(text=BTN_SETTINGS)],
+            [KeyboardButton(text=BTN_IDEA)],
         ],
         resize_keyboard=True,
         input_field_placeholder="Спроси или попроси что-нибудь…",
@@ -245,6 +251,22 @@ def dates_keyboard(entries: Sequence[Upcoming]) -> InlineKeyboardMarkup | None:
                 )
             ]
             for entry in entries[:MAX_LIST_BUTTONS]
+        ]
+    )
+
+
+def subscriptions_keyboard(items: Sequence[WebSubscription]) -> InlineKeyboardMarkup | None:
+    if not items:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=_short(f"❌ {item.time} {item.query}"),
+                    callback_data=SubscriptionCb(subscription_id=item.id).pack(),
+                )
+            ]
+            for item in items[:MAX_LIST_BUTTONS]
         ]
     )
 

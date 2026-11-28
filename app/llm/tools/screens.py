@@ -25,6 +25,7 @@ Screen = Literal[
     "notes",
     "memory",
     "settings",
+    "subscriptions",
 ]
 
 
@@ -33,7 +34,8 @@ class ShowScreenArgs(ToolArgs):
         description="today, tomorrow — обзор дня; week — неделя; mail — письма; morning — "
         "утреннее сообщение; evening — итоги дня и планы на завтра; shopping, todo — списки; "
         "habits — привычки; dates — важные даты; alarms — будильники; notes — заметки; "
-        "memory — что бот помнит о пользователе; settings — настройки."
+        "memory — что бот помнит о пользователе; settings — настройки; subscriptions — "
+        "подписки на сводки из интернета."
     )
 
 

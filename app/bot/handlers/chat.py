@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import tempfile
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 from aiogram import F, Router
@@ -14,11 +15,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot.formatting import esc
 from app.bot.handlers.confirm import confirm_by_words
+from app.bot.handlers.feedback import forward_feedback
 from app.bot.screens import send_screen
 from app.bot.sending import send_agent_reply
 from app.db.models import User
 from app.deps import Deps
 from app.errors import LLMError
+from app.files import Attachment
 
 log = logging.getLogger(__name__)
 router = Router(name="chat")
@@ -39,18 +42,23 @@ LLM_DOWN = (
 
 
 async def process_text(
-    message: Message, text: str, deps: Deps, session: AsyncSession, user: User
+    message: Message,
+    text: str,
+    deps: Deps,
+    session: AsyncSession,
+    user: User,
+    attachments: Sequence[Attachment] = (),
 ) -> None:
-    """Передаёт реплику агенту и отправляет его ответ."""
+    """Передаёт реплику (и присланные с ней файлы) агенту и отправляет его ответ."""
     assert message.bot is not None
     started = time.monotonic()
     async with deps.user_locks[user.id]:
         # Короткое «да» или «нет» сразу после вопроса с кнопками — это ответ на него.
-        if await confirm_by_words(message, text, deps, session, user):
+        if not attachments and await confirm_by_words(message, text, deps, session, user):
             return
         try:
             async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
-                reply = await deps.agent.run(session, user, text)
+                reply = await deps.agent.run(session, user, text, attachments)
         except LLMError as exc:
             await message.answer(LLM_DOWN.format(reason=esc(exc)))
             return
@@ -63,6 +71,7 @@ async def process_text(
     await send_agent_reply(message, reply)
     for screen in reply.screens:
         await send_screen(deps, session, user, screen)
+    await forward_feedback(deps, session, user, reply.feedback_ids)
 
 
 @router.message(F.voice | F.video_note | F.audio)
@@ -119,5 +128,6 @@ async def on_text(message: Message, deps: Deps, session: AsyncSession, user: Use
 @router.message()
 async def on_other(message: Message) -> None:
     await message.answer(
-        "Я понимаю текст и голосовые сообщения. Картинки, файлы и стикеры пока не умею."
+        "Я понимаю текст, голосовые, фото и документы (PDF, Word, текстовые файлы). "
+        "Стикеры, видео и остальное пока не умею."
     )

@@ -16,7 +16,7 @@ from app.llm.agent import AgentReply
 
 log = logging.getLogger(__name__)
 
-_TAG_RE = re.compile(r"</?(?:b|i|s|u|code|pre)>")
+_TAG_RE = re.compile(r"</?(?:b|i|s|u|code|pre|a)(?:\s[^>]*)?>")
 
 Markup = InlineKeyboardMarkup | ReplyKeyboardMarkup | None
 
