@@ -73,7 +73,9 @@ def settings_to_dict(user: User) -> dict[str, Any]:
     """Меняет настройки пользователя: город («я в Москве», «я переехал в Токио»), время
     утреннего и вечернего сообщений («присылай сводку в 8:30», «итоги дня в 22:00», «отключи
     вечерние итоги»), напоминания о событиях («напоминай о встречах за час»), уведомления о
-    важных письмах и тихие часы. Передавай только то, что меняется.""",
+    важных письмах и тихие часы. Время может быть любым: «утреннее» сообщение можно получать
+    и в 13:00. Передавай только то, что меняется; несколько настроек — одним вызовом. Если в
+    ответе есть warning, обязательно передай его суть пользователю.""",
 )
 async def update_settings(ctx: ToolContext, args: UpdateSettingsArgs) -> dict[str, Any]:
     if not args.model_fields_set or all(getattr(args, f) is None for f in args.model_fields_set):
@@ -106,4 +108,13 @@ async def update_settings(ctx: ToolContext, args: UpdateSettingsArgs) -> dict[st
     except ValueError as exc:
         raise AssistantError(str(exc)) from exc
     await ctx.session.flush()
-    return {"status": "updated", "settings": settings_to_dict(user)}
+    result: dict[str, Any] = {"status": "updated", "settings": settings_to_dict(user)}
+    conflicts = users.schedule_conflicts(user)
+    if conflicts:
+        result["warning"] = (
+            f"в тихие часы {user.quiet_start}-{user.quiet_end} попадает: {', '.join(conflicts)}. "
+            "Тихие часы останавливают только уведомления о письмах, поэтому это сообщение всё "
+            "равно придёт в своё время. Скажи об этом пользователю и предложи перенести его "
+            "на время после тихих часов."
+        )
+    return result

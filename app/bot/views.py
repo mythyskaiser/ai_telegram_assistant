@@ -29,7 +29,7 @@ from app.errors import AssistantError
 from app.google.calendar import CALENDAR_EMOJI
 from app.services import dates, facts, habits, lists, notes, reminders
 from app.services.lists import ListKind
-from app.services.users import now_for, tz_of
+from app.services.users import now_for, schedule_conflicts, tz_of
 from app.timeutils import day_bounds, fmt_date, fmt_time, tz_offset
 
 log = logging.getLogger(__name__)
@@ -201,12 +201,24 @@ async def _dates_ahead(session: AsyncSession, user: User, today: dt.date) -> str
     return "<b>Скоро</b>\n" + "\n".join(fmt.date_line(entry) for entry in ahead)
 
 
+def greeting(hour: int) -> str:
+    """Приветствие по времени суток: «утреннее» сообщение можно назначить на любой час."""
+    if 5 <= hour < 12:
+        return "🌅 Доброе утро"
+    if 12 <= hour < 18:
+        return "☀️ Добрый день"
+    if 18 <= hour < 23:
+        return "🌆 Добрый вечер"
+    return "🌙 Доброй ночи"
+
+
 async def morning(deps: Deps, session: AsyncSession, user: User) -> str:
     """Утреннее сообщение: погода, план дня, близкие даты и почта."""
     name = f", {user.first_name}" if user.first_name else ""
-    today = now_for(user).date()
+    now = now_for(user)
+    today = now.date()
     parts = [
-        f"🌅 Доброе утро{fmt.esc(name)}!",
+        f"{greeting(now.hour)}{fmt.esc(name)}!",
         await day_overview(deps, session, user, today, heading="Сегодня"),
     ]
     if user.latitude is None:
@@ -341,6 +353,13 @@ async def settings_view(
     quiet_line = (
         "нет" if user.quiet_start == user.quiet_end else f"{user.quiet_start}–{user.quiet_end}"
     )
+    conflicts = schedule_conflicts(user)
+    conflict_line = (
+        f"⚠️ В тихие часы попадает {' и '.join(conflicts)} — придёт всё равно. "
+        "Перенеси время или тихие часы.\n"
+        if conflicts
+        else ""
+    )
     if not deps.google.configured:
         google_line = "не настроен на сервере бота"
     elif account is None:
@@ -364,7 +383,8 @@ async def settings_view(
         f"🔔 Напоминания о событиях: {lead_line}\n"
         f"📬 Уведомления о важных письмах: "
         f"{'включены' if user.mail_alerts_enabled else 'выключены'}\n"
-        f"🤫 Тихие часы: {quiet_line}\n"
+        f"🤫 Тихие часы: {quiet_line} <i>(без уведомлений о письмах)</i>\n"
+        f"{conflict_line}"
         f"🔗 Google: {google_line}"
     )
     return text, settings_keyboard(user, google_connected=account is not None)

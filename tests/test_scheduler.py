@@ -163,7 +163,7 @@ async def test_morning_message_is_sent_once_a_day(
 
     assert await jobs.send_morning(deps) == 1
     text = telegram.last_text
-    assert "Доброе утро, Иван" in text and "Планёрка" in text
+    assert ", Иван!" in text and "Планёрка" in text
     assert "Оплатить интернет" in text and "Отчёт" in text and "СЕКРЕТ" not in text
     assert "в каком ты городе" in text  # город не задан — бот просит его назвать
     assert await jobs.send_morning(deps) == 0

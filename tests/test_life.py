@@ -163,6 +163,31 @@ def test_quiet_hours_and_daily_times() -> None:
     assert user.evening_enabled is False
 
 
+def test_greeting_follows_time_of_day() -> None:
+    from app.bot.views import greeting
+
+    assert [greeting(h) for h in (4, 5, 11, 12, 13, 17, 18, 22, 23)] == [
+        "🌙 Доброй ночи", "🌅 Доброе утро", "🌅 Доброе утро", "☀️ Добрый день", "☀️ Добрый день",
+        "☀️ Добрый день", "🌆 Добрый вечер", "🌆 Добрый вечер", "🌙 Доброй ночи",
+    ]  # fmt: skip
+
+
+def test_scheduled_messages_inside_quiet_hours_are_flagged() -> None:
+    user = User(
+        id=1, timezone="Asia/Tokyo", digest_enabled=True, digest_time="13:00",
+        evening_enabled=True, evening_time="21:00", quiet_start="03:00", quiet_end="10:00",
+    )  # fmt: skip
+    assert users.schedule_conflicts(user) == []  # сообщение в 13:00, тихие часы до 10:00
+    user.digest_time = "07:30"
+    assert users.schedule_conflicts(user) == ["утреннее сообщение в 07:30"]
+    user.quiet_start, user.quiet_end = "20:00", "08:00"  # через полночь
+    assert users.schedule_conflicts(user) == [
+        "утреннее сообщение в 07:30", "вечерние итоги в 21:00",
+    ]  # fmt: skip
+    user.digest_enabled = user.evening_enabled = False
+    assert users.schedule_conflicts(user) == []
+
+
 async def test_weather_service_parses_forecast(weather: FakeWeather) -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(weather.handle)) as http:
         service = WeatherService(http)
@@ -280,6 +305,28 @@ async def test_city_sets_timezone_and_weather_tool(deps: Deps, user: User, llm: 
     assert mine["forecast"][1]["conditions"] == "дождь"
     assert mine["forecast"][1]["precipitation_probability_percent"] == 80
     assert sochi["city"] == "Сочи" and len(sochi["forecast"]) == 1
+
+
+async def test_any_time_for_morning_message_and_quiet_hours_warning(
+    deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, user: User, llm: FakeLLM
+) -> None:
+    # «Утреннее сообщение в 13 дня, тихие часы с 3 ночи до 10 утра» — допустимо, без замечаний.
+    llm.call(("update_settings", {"digest_time": "13:00", "quiet_hours": "03:00-10:00"})).say("Ок")
+    await ask(deps, "утреннее сообщение в 13 дня, тихий час с 3 ночи до 10 утра")
+    result = llm.tool_results()[-1]
+    assert result["settings"]["morning_message"] == "13:00"
+    assert result["settings"]["quiet_hours"] == "03:00-10:00" and "warning" not in result
+
+    # А вот сообщение, назначенное на тихие часы, придёт всё равно — об этом предупреждаем.
+    llm.call(("update_settings", {"digest_time": "07:30"})).say("Предупреждаю")
+    await ask(deps, "верни утреннее сообщение на 7:30")
+    warning = llm.tool_results()[-1]["warning"]
+    assert "утреннее сообщение в 07:30" in warning and "03:00-10:00" in warning
+
+    await tg.text("/settings")
+    shown = telegram.last_text
+    assert "Тихие часы: 03:00–10:00" in shown
+    assert "⚠️ В тихие часы попадает утреннее сообщение в 07:30" in shown
 
 
 async def test_recurring_events(
@@ -602,7 +649,7 @@ async def test_morning_message_has_weather_dates_and_deadlines(
 
     assert await jobs.send_morning(deps) == 1
     shown = telegram.last_text
-    assert "Доброе утро, Иван" in shown and "<b>Токио</b>: +8…+15°" in shown
+    assert ", Иван!" in shown and "<b>Токио</b>: +8…+15°" in shown
     assert "Скоро" in shown and "День рождения мамы — через 3 дня" in shown
     assert "Сдать отчёт" in shown and "‼️ срок" in shown
     assert "в каком ты городе" not in shown
@@ -629,7 +676,7 @@ async def test_disabled_morning_still_reminds_about_dates_and_deadlines(
     assert await jobs.send_morning(deps) == 1
     shown = telegram.last_text
     assert "Напоминание" in shown and "Годовщина — завтра" in shown and "Сдать отчёт" in shown
-    assert "Доброе утро" not in shown
+    assert ", Иван!" not in shown  # приветствия и обзора дня нет — только напоминание
 
 
 async def test_evening_messages_are_sent_once(

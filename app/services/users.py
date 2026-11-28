@@ -93,15 +93,33 @@ def set_quiet_hours(user: User, value: str) -> None:
     user.quiet_end = parse_hhmm(parts[1]).strftime("%H:%M")
 
 
-def in_quiet_hours(user: User, now: dt.datetime | None = None) -> bool:
-    """Идут ли сейчас тихие часы пользователя. Интервал может переходить через полночь."""
-    current = (now or now_for(user)).strftime("%H:%M")
-    start, end = user.quiet_start, user.quiet_end
+def _within(time_text: str, start: str, end: str) -> bool:
+    """Попадает ли время «ЧЧ:ММ» в интервал. Интервал может переходить через полночь."""
     if start == end:
         return False
     if start < end:
-        return start <= current < end
-    return current >= start or current < end
+        return start <= time_text < end
+    return time_text >= start or time_text < end
+
+
+def in_quiet_hours(user: User, now: dt.datetime | None = None) -> bool:
+    """Идут ли сейчас тихие часы пользователя."""
+    current = (now or now_for(user)).strftime("%H:%M")
+    return _within(current, user.quiet_start, user.quiet_end)
+
+
+def schedule_conflicts(user: User) -> list[str]:
+    """Ежедневные сообщения, назначенные на тихие часы.
+
+    Тихие часы останавливают только уведомления о письмах: сообщения по расписанию приходят в
+    своё время. Поэтому о совпадении нужно сказать пользователю, а не молча будить его.
+    """
+    conflicts = []
+    if user.digest_enabled and _within(user.digest_time, user.quiet_start, user.quiet_end):
+        conflicts.append(f"утреннее сообщение в {user.digest_time}")
+    if user.evening_enabled and _within(user.evening_time, user.quiet_start, user.quiet_end):
+        conflicts.append(f"вечерние итоги в {user.evening_time}")
+    return conflicts
 
 
 def set_place(user: User, *, city: str, latitude: float, longitude: float) -> None:
