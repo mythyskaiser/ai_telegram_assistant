@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from tests.fake_google import FakeGoogle
+from tests.fake_telegram_web import FakeChannels, FakeTelegraph
 
 PLACES: dict[str, dict[str, Any]] = {
     "токио": {"name": "Токио", "latitude": 35.6895, "longitude": 139.69171,
@@ -75,12 +76,22 @@ class FakeWeather:
         )
 
 
-def fake_internet(google: FakeGoogle, weather: FakeWeather) -> httpx.MockTransport:
-    """Транспорт, который раздаёт запросы подставным Google и сервису погоды."""
+def fake_internet(
+    google: FakeGoogle,
+    weather: FakeWeather,
+    channels: FakeChannels | None = None,
+    telegraph: FakeTelegraph | None = None,
+) -> httpx.MockTransport:
+    """Транспорт, который раздаёт запросы подставным Google, погоде, каналам и Telegraph."""
 
     def route(request: httpx.Request) -> httpx.Response:
-        if request.url.host.endswith("open-meteo.com"):
+        host = request.url.host
+        if host.endswith("open-meteo.com"):
             return weather.handle(request)
+        if host == "t.me" and channels is not None:
+            return channels.handle(request)
+        if host == "api.telegra.ph" and telegraph is not None:
+            return telegraph.handle(request)
         return google._handle(request)
 
     return httpx.MockTransport(route)

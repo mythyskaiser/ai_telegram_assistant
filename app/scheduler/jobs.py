@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.bot import formatting as fmt
 from app.bot import views
 from app.bot.keyboards import fired_alarm_keyboard, habit_reminder_keyboard
+from app.bot.news import run_digest
 from app.bot.screens import send_evening_messages
 from app.bot.sending import send_html
 from app.db.models import GoogleAccount, Habit, OAuthState, Reminder, User, WebSubscription
@@ -54,6 +55,7 @@ def build_scheduler(deps: Deps) -> AsyncIOScheduler:
     scheduler.add_job(
         send_web_subscriptions, "cron", second=55, args=[deps], id="web_subscriptions"
     )
+    scheduler.add_job(send_news_digests, "cron", second=35, args=[deps], id="news_digests")
     scheduler.add_job(cleanup, "cron", minute=47, args=[deps], id="cleanup")
     return scheduler
 
@@ -401,6 +403,33 @@ async def send_web_subscriptions(deps: Deps) -> int:
                 log.exception("ошибка при отправке сводки %s", item.id)
             await session.commit()
     return sent
+
+
+# --- новости из каналов ---
+
+
+async def send_news_digests(deps: Deps) -> int:
+    """Запускает ежедневные сводки новостей, время которых наступило.
+
+    Сама сводка готовится в фоне около минуты; здесь только отметка и запуск. Возвращает
+    число запущенных сводок.
+    """
+    if deps.channels is None or deps.digest is None or not deps.settings.news_enabled:
+        return 0
+    started = 0
+    async with deps.db.session() as session:
+        users_with_news = await session.scalars(select(User).where(User.news_time.is_not(None)))
+        for user in users_with_news.all():
+            now = now_for(user)
+            if not _is_due(now, user.news_time or "", user.news_last_sent):
+                continue
+            # Отметка до запуска: неудавшаяся сводка в этот день не повторяется и не
+            # оплачивается второй раз.
+            user.news_last_sent = now.date()
+            await session.commit()
+            deps.spawn(run_digest(deps, user.id, "schedule"))
+            started += 1
+    return started
 
 
 # --- уборка ---

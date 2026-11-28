@@ -10,7 +10,7 @@ from app.db.models import User
 from app.errors import AssistantError
 from app.llm.tools.base import registry
 from app.llm.tools.registry import ToolArgs, ToolContext
-from app.services import users
+from app.services import news, users
 from app.timeutils import tz_offset
 
 Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
@@ -45,6 +45,11 @@ class UpdateSettingsArgs(ToolArgs):
     )
     mail_alerts: bool | None = Field(
         default=None, description="Присылать ли уведомления о важных письмах."
+    )
+    news_time: str | None = Field(
+        default=None,
+        description="Время ежедневной сводки новостей из Telegram-каналов в формате ЧЧ:ММ "
+        "или «off», чтобы присылать её только по запросу.",
     )
     quiet_hours: str | None = Field(
         default=None,
@@ -82,6 +87,7 @@ def settings_to_dict(user: User) -> dict[str, Any]:
         ),
         "mail_alerts": user.mail_alerts_enabled,
         "quiet_hours": span(user.quiet_start, user.quiet_end),
+        "news_digest": user.news_time or "off",
     }
     if by_day:
         result["quiet_hours_by_day"] = by_day
@@ -93,8 +99,9 @@ def settings_to_dict(user: User) -> dict[str, Any]:
     """Меняет настройки пользователя: город («я в Москве», «я переехал в Токио»), время
     утреннего и вечернего сообщений («присылай сводку в 8:30», «итоги дня в 22:00», «отключи
     вечерние итоги»), напоминания о событиях («напоминай о встречах за час»), уведомления о
-    важных письмах и тихие часы — общие или свои для отдельных дней недели («в выходные
-    тихий час с 2 до 10»). Время может быть любым: «утреннее» сообщение можно получать и в
+    важных письмах, ежедневную сводку новостей из каналов («присылай новости каждый день в
+    20:00») и тихие часы — общие или свои для отдельных дней недели («в выходные тихий час
+    с 2 до 10»). Время может быть любым: «утреннее» сообщение можно получать и в
     13:00. Передавай только то, что меняется; несколько настроек — одним вызовом. Если в
     ответе есть warning, обязательно передай его суть пользователю.""",
 )
@@ -124,6 +131,8 @@ async def update_settings(ctx: ToolContext, args: UpdateSettingsArgs) -> dict[st
             users.set_reminder_lead(user, args.event_reminder_minutes)
         if args.mail_alerts is not None:
             user.mail_alerts_enabled = args.mail_alerts
+        if args.news_time is not None:
+            news.set_news_time(user, args.news_time)
         if args.quiet_hours is not None:
             users.set_quiet_hours(user, args.quiet_hours, args.quiet_hours_days)
         elif args.quiet_hours_days:
@@ -132,6 +141,11 @@ async def update_settings(ctx: ToolContext, args: UpdateSettingsArgs) -> dict[st
         raise AssistantError(str(exc)) from exc
     await ctx.session.flush()
     result: dict[str, Any] = {"status": "updated", "settings": settings_to_dict(user)}
+    if user.news_time and not await news.list_channels(ctx.session, user.id):
+        result["note"] = (
+            "каналы для новостей ещё не выбраны — без них сводка не придёт. Попроси назвать "
+            "каналы: @имя или ссылку."
+        )
     conflicts = users.schedule_conflicts(user)
     if conflicts:
         result["warning"] = (

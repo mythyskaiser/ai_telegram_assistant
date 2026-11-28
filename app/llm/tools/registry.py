@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.channels import ChannelReader
 from app.db.models import User
 from app.errors import AssistantError
 from app.google.gateway import GoogleGateway
@@ -71,6 +72,9 @@ class ToolLimits:
 
     web_search_enabled: bool = True
     web_subscription_limit: int = 3
+    news_enabled: bool = True
+    news_channel_limit: int = 6
+    news_daily_limit: int = 3
 
 
 @dataclass
@@ -81,6 +85,8 @@ class ToolContext:
     user: User
     google: GoogleGateway
     weather: WeatherService
+    # Чтение публичных каналов; None — новости на этом боте выключены.
+    channels: ChannelReader | None = None
     limits: ToolLimits = field(default_factory=ToolLimits)
     confirmations: list[Confirmation] = field(default_factory=list)
     saved_facts: list[SavedFact] = field(default_factory=list)
@@ -89,6 +95,8 @@ class ToolContext:
     forget_conversation: bool = False
     # Обращения к разработчикам, которые бот перешлёт им после ответа.
     feedback_ids: list[int] = field(default_factory=list)
+    # Пользователь попросил сводку новостей: бот подготовит её в фоне после ответа.
+    news_digest: bool = False
 
     @property
     def tz(self) -> ZoneInfo:

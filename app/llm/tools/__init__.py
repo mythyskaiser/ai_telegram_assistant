@@ -24,6 +24,7 @@ from . import (  # noqa: F401  isort: skip
     alarms,
     settings,
     web,
+    news,
     feedback,
 )
 

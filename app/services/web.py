@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Sequence
 from typing import Literal
 
 from sqlalchemy import delete, func, select
@@ -112,15 +113,19 @@ async def searches_last_day(session: AsyncSession, user_id: int, source: str = "
     return count or 0
 
 
-async def spending(session: AsyncSession, since: dt.datetime) -> tuple[int, float]:
-    """Число поисков и их суммарная стоимость в рублях с указанного момента, по всем людям."""
-    row = (
-        await session.execute(
-            select(func.count(), func.coalesce(func.sum(WebSearchLog.cost), 0.0)).where(
-                WebSearchLog.created_at >= since
-            )
-        )
-    ).one()
+async def spending(
+    session: AsyncSession, since: dt.datetime, sources: Sequence[str] | None = None
+) -> tuple[int, float]:
+    """Число платных запросов и их стоимость в рублях с указанного момента, по всем людям.
+
+    `sources` ограничивает подсчёт: например, только сводки новостей.
+    """
+    stmt = select(func.count(), func.coalesce(func.sum(WebSearchLog.cost), 0.0)).where(
+        WebSearchLog.created_at >= since
+    )
+    if sources is not None:
+        stmt = stmt.where(WebSearchLog.source.in_(sources))
+    row = (await session.execute(stmt)).one()
     return int(row[0]), float(row[1])
 
 

@@ -17,17 +17,20 @@ from aiogram.exceptions import TelegramNetworkError, TelegramUnauthorizedError
 from pydantic import ValidationError
 
 from app.bot.dispatcher import build_dispatcher, set_bot_commands
+from app.channels import ChannelReader
 from app.config import Settings, get_settings
 from app.db.base import Database
 from app.deps import Deps
 from app.google.gateway import GoogleGateway
 from app.google.oauth import GoogleOAuth, TokenCipher
 from app.llm.agent import Agent, create_llm_client
+from app.llm.digest import DigestBuilder
 from app.llm.tools import registry
 from app.llm.tools.registry import ToolLimits
 from app.llm.websearch import WebSearch
 from app.scheduler.jobs import build_scheduler
 from app.stt.transcriber import Transcriber, build_transcriber
+from app.telegraph import Telegraph
 from app.weather import WeatherService
 from app.web.oauth_server import start_web_server
 
@@ -48,6 +51,7 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
     )
     google = GoogleGateway(oauth, http)
     weather = WeatherService(http)
+    channels = ChannelReader(http) if settings.news_enabled else None
     client = create_llm_client(
         base_url=settings.llm_base_url,
         api_key=settings.llm_api_key.get_secret_value(),
@@ -59,9 +63,13 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         registry=registry,
         google=google,
         weather=weather,
+        channels=channels,
         limits=ToolLimits(
             web_search_enabled=settings.web_search_enabled,
             web_subscription_limit=settings.web_subscription_limit,
+            news_enabled=settings.news_enabled,
+            news_channel_limit=settings.news_channel_limit,
+            news_daily_limit=settings.news_daily_limit,
         ),
         max_tool_rounds=settings.llm_max_tool_rounds,
         request_timeout=settings.llm_timeout,
@@ -80,6 +88,11 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         web=WebSearch(client, model=settings.web_search_model, timeout=settings.llm_timeout)
         if settings.web_search_enabled
         else None,
+        channels=channels,
+        digest=DigestBuilder(client, model=settings.news_model, timeout=settings.news_timeout)
+        if settings.news_enabled
+        else None,
+        telegraph=Telegraph(http) if settings.news_enabled else None,
     )
 
 
@@ -170,6 +183,8 @@ async def run(settings: Settings | None = None, *, handle_signals: bool = True) 
         finally:
             if warm_up is not None:
                 warm_up.cancel()
+            for task in list(deps.tasks):
+                task.cancel()  # недособранные сводки новостей при остановке не доделываются
             if scheduler is not None:
                 scheduler.shutdown(wait=False)
             if web_runner is not None:

@@ -14,7 +14,7 @@ from aiogram.utils.chat_action import ChatActionSender
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot.formatting import esc
-from app.bot.handlers.chat import MAX_FILE_BYTES, process_text
+from app.bot.handlers.chat import MAX_FILE_BYTES, process_text, with_forward_note
 from app.db.models import User
 from app.deps import Deps
 from app.files import SUPPORTED, Attachment, UnsupportedFile, read_attachment
@@ -58,7 +58,7 @@ async def on_file(message: Message, deps: Deps, session: AsyncSession, user: Use
     messages = await _collect_album(message, deps, user)
     if messages is None:
         return
-    caption = next((m.caption for m in messages if m.caption), "") or ""
+    caption = with_forward_note(message, next((m.caption for m in messages if m.caption), ""))
     skipped = max(0, len(messages) - MAX_ATTACHMENTS)
 
     attachments: list[Attachment] = []

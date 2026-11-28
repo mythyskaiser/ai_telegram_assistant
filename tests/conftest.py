@@ -33,6 +33,7 @@ from aiogram.types import File as TgFile
 from aiogram.types import User as TgUser
 
 from app.bot.dispatcher import build_dispatcher
+from app.channels import ChannelReader
 from app.config import Settings
 from app.db.base import Database
 from app.db.models import GoogleAccount, User
@@ -40,12 +41,15 @@ from app.deps import Deps
 from app.google.gateway import GoogleGateway
 from app.google.oauth import SCOPES, GoogleOAuth, TokenCipher
 from app.llm.agent import Agent
+from app.llm.digest import DigestBuilder
 from app.llm.tools import registry
 from app.llm.tools.registry import ToolLimits
 from app.llm.websearch import WebSearch
+from app.telegraph import Telegraph
 from app.timeutils import utcnow
 from app.weather import WeatherService
 from tests.fake_google import FakeGoogle
+from tests.fake_telegram_web import FakeChannels, FakeTelegraph
 from tests.fake_weather import FakeWeather, fake_internet
 
 USER_ID = 1001
@@ -137,9 +141,22 @@ class UpdateFactory:
         *,
         reply_to: int | None = None,
         reply_to_text: str = "…",
+        forwarded_from: tuple[str | None, str] | None = None,
     ) -> None:
-        """Текстовое сообщение; `reply_to` — id сообщения бота, на которое это ответ."""
+        """Текстовое сообщение; `reply_to` — id сообщения бота, на которое это ответ.
+
+        `forwarded_from` — (@имя, название) канала, из которого пост переслан.
+        """
         extra: dict[str, Any] = {"text": text}
+        if forwarded_from is not None:
+            username, title = forwarded_from
+            chat = {"id": -1001234567890, "type": "channel", "title": title}
+            extra["forward_origin"] = {
+                "type": "channel",
+                "date": int(utcnow().timestamp()),
+                "chat": chat | ({"username": username} if username else {}),
+                "message_id": 77,
+            }
         if reply_to is not None:
             extra["reply_to_message"] = {
                 "message_id": reply_to,
@@ -297,6 +314,46 @@ class FakeSearch:
         )
 
 
+class FakeDigestLLM:
+    """Подменяет модель, которая пишет сводку новостей.
+
+    По умолчанию делает из каждого поста отдельный сюжет; `reply` задаёт ответ целиком.
+    """
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.reply: str | None = None
+        self.cost: float | None = 0.57
+        self.error: Exception | None = None
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    def posts(self, request_index: int = -1) -> list[str]:
+        """Посты, которые модель получила в запросе, по порядку номеров."""
+        body = self.requests[request_index]["messages"][1]["content"]
+        return [line.split("] ", 1)[1] for line in body.split("\n\n")]
+
+    async def _create(self, **kwargs: Any) -> Any:
+        self.requests.append(copy.deepcopy(kwargs))
+        if self.error is not None:
+            raise self.error
+        content = self.reply
+        if content is None:
+            stories = [
+                {
+                    "title": text.split(") ", 1)[1][:60],
+                    "summary": f"Суть: {text.split(') ', 1)[1][:80]}",
+                    "section": "Общество",
+                    "posts": [number],
+                }
+                for number, text in enumerate(self.posts(), start=1)
+            ]
+            content = json.dumps({"stories": stories}, ensure_ascii=False)
+        message = SimpleNamespace(content=content)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=message)], usage=SimpleNamespace(cost=self.cost)
+        )
+
+
 # --- фикстуры ---
 
 _SHARED_DEPS: Deps | None = None
@@ -342,6 +399,22 @@ def search() -> FakeSearch:
 
 
 @pytest.fixture
+def site() -> FakeChannels:
+    """Открытые страницы Telegram-каналов."""
+    return FakeChannels()
+
+
+@pytest.fixture
+def telegraph() -> FakeTelegraph:
+    return FakeTelegraph()
+
+
+@pytest.fixture
+def digest_llm() -> FakeDigestLLM:
+    return FakeDigestLLM()
+
+
+@pytest.fixture
 async def deps(
     settings: Settings,
     telegram: FakeTelegram,
@@ -349,6 +422,9 @@ async def deps(
     google: FakeGoogle,
     weather: FakeWeather,
     search: FakeSearch,
+    site: FakeChannels,
+    telegraph: FakeTelegraph,
+    digest_llm: FakeDigestLLM,
 ) -> AsyncIterator[Deps]:
     """Зависимости приложения с подменёнными внешними сервисами.
 
@@ -358,7 +434,7 @@ async def deps(
     global _SHARED_DEPS, _DISPATCHER
     db = Database(settings.database_url)
     await db.create_schema()
-    http = httpx.AsyncClient(transport=fake_internet(google, weather))
+    http = httpx.AsyncClient(transport=fake_internet(google, weather, site, telegraph))
     oauth = GoogleOAuth(
         client_id=settings.google_client_id,
         client_secret=settings.google_client_secret.get_secret_value(),
@@ -373,21 +449,29 @@ async def deps(
         default=DefaultBotProperties(parse_mode="HTML"),
     )
     weather_service = WeatherService(http)
+    reader = ChannelReader(http, page_delay=0)
     agent = Agent(  # type: ignore[arg-type]
         llm,
         model="test-model",
         registry=registry,
         google=gateway,
         weather=weather_service,
+        channels=reader,
         limits=ToolLimits(
             web_search_enabled=settings.web_search_enabled,
             web_subscription_limit=settings.web_subscription_limit,
+            news_enabled=settings.news_enabled,
+            news_channel_limit=settings.news_channel_limit,
+            news_daily_limit=settings.news_daily_limit,
         ),
     )
     fresh = Deps(
         settings=settings, db=db, bot=bot, http=http, google=gateway, weather=weather_service,
         agent=agent, bot_username="test_bot",
         web=WebSearch(search, model="perplexity/sonar"),  # type: ignore[arg-type]
+        channels=reader,
+        digest=DigestBuilder(digest_llm, model="news-model"),  # type: ignore[arg-type]
+        telegraph=Telegraph(http),
     )  # fmt: skip
     if _SHARED_DEPS is None:
         _SHARED_DEPS = fresh
@@ -396,6 +480,8 @@ async def deps(
         for name in vars(fresh):
             setattr(_SHARED_DEPS, name, getattr(fresh, name))
     yield _SHARED_DEPS
+    for task in list(_SHARED_DEPS.tasks):
+        task.cancel()
     await http.aclose()
     await db.dispose()
 

@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.bot.formatting import esc
 from app.bot.handlers.confirm import confirm_by_words
 from app.bot.handlers.feedback import forward_feedback
+from app.bot.news import run_digest
 from app.bot.screens import send_screen
 from app.bot.sending import send_agent_reply
 from app.db.models import User
@@ -72,6 +73,22 @@ async def process_text(
     for screen in reply.screens:
         await send_screen(deps, session, user, screen)
     await forward_feedback(deps, session, user, reply.feedback_ids)
+    if reply.news_digest:
+        # Сводка готовится около минуты — в фоне, чтобы бот оставался доступен.
+        deps.spawn(run_digest(deps, user.id, "request"))
+
+
+def with_forward_note(message: Message, text: str) -> str:
+    """Добавляет к пересланному посту канала пометку, откуда он.
+
+    По ней ассистент узнаёт @имя канала — например, чтобы добавить его в новости.
+    """
+    origin = message.forward_origin
+    chat = getattr(origin, "chat", None)
+    if chat is None or getattr(origin, "type", None) != "channel":
+        return text
+    name = f"@{chat.username}" if chat.username else "закрытый канал без @имени"
+    return f"[Пост переслан из канала «{chat.title}» ({name})]\n{text}".strip()
 
 
 @router.message(F.voice | F.video_note | F.audio)
@@ -122,7 +139,7 @@ async def on_unknown_command(message: Message) -> None:
 @router.message(F.text)
 async def on_text(message: Message, deps: Deps, session: AsyncSession, user: User) -> None:
     assert message.text is not None
-    await process_text(message, message.text, deps, session, user)
+    await process_text(message, with_forward_note(message, message.text), deps, session, user)
 
 
 @router.message()

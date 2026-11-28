@@ -20,6 +20,7 @@ from app.bot.keyboards import (
     facts_keyboard,
     habits_keyboard,
     list_keyboard,
+    news_keyboard,
     settings_keyboard,
     subscriptions_keyboard,
     tomorrow_keyboard,
@@ -28,7 +29,7 @@ from app.db.models import TodoItem, User
 from app.deps import Deps
 from app.errors import AssistantError
 from app.google.calendar import CALENDAR_EMOJI
-from app.services import dates, facts, habits, lists, notes, reminders, web
+from app.services import dates, facts, habits, lists, news, notes, reminders, web
 from app.services.lists import ListKind
 from app.services.users import now_for, quiet_hours_text, schedule_conflicts, tz_of
 from app.timeutils import day_bounds, fmt_date, fmt_time, tz_offset
@@ -345,6 +346,36 @@ async def subscriptions_view(deps: Deps, session: AsyncSession, user: User) -> S
     items = await web.list_subscriptions(session, user.id)
     text = fmt.format_subscriptions(items, deps.settings.web_subscription_limit)
     return text, subscriptions_keyboard(items)
+
+
+async def news_view(deps: Deps, session: AsyncSession, user: User) -> Screen:
+    settings = deps.settings
+    channels = await news.list_channels(session, user.id)
+    if not channels:
+        return (
+            "📰 Каналы для новостей пока не выбраны.\n\n"
+            "Напиши, например: «хочу видеть новости из @durov и @telegram» — подойдёт @имя "
+            "канала или ссылка на него. Можно и командой: <code>/news @durov @telegram</code>.\n\n"
+            "<i>Читать можно только публичные каналы: у закрытых, куда попадают по "
+            "ссылке-приглашению, открытой ленты нет.</i>",
+            None,
+        )
+    lines = ["📰 <b>Новости из каналов</b>", ""]
+    lines += [f"• {fmt.esc(item.title)} — @{fmt.esc(item.username)}" for item in channels]
+    used = await news.digests_last_day(session, user.id)
+    left = max(0, settings.news_daily_limit - used)
+    schedule = f"каждый день в {user.news_time}" if user.news_time else "только по запросу"
+    lines += [
+        "",
+        f"🕗 Сводка: {schedule}",
+        f"Сводок по запросу сегодня осталось: {left} из {settings.news_daily_limit}",
+        "",
+        "<i>Сводка — статья с новостями за время с прошлой сводки, но не больше суток. "
+        "Одинаковые новости из разных каналов склеены в одну. Добавить канал — пришли его "
+        f"@имя или ссылку; всего можно до {settings.news_channel_limit}. Расписание: "
+        "«присылай новости каждый день в 20:00».</i>",
+    ]
+    return "\n".join(lines), news_keyboard(channels)
 
 
 async def settings_view(

@@ -13,6 +13,7 @@ import openai
 from openai import AsyncOpenAI
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.channels import ChannelReader
 from app.db.models import User
 from app.errors import LLMError
 from app.files import Attachment
@@ -25,7 +26,7 @@ from app.llm.tools.registry import (
     ToolLimits,
     ToolRegistry,
 )
-from app.services import facts, history
+from app.services import facts, history, news
 from app.services.users import now_for
 from app.weather import WeatherService
 
@@ -46,6 +47,8 @@ class AgentReply:
     screens: list[str] = field(default_factory=list)
     # Обращения к разработчикам, которые нужно переслать им.
     feedback_ids: list[int] = field(default_factory=list)
+    # Нужно подготовить и прислать сводку новостей из каналов.
+    news_digest: bool = False
     tools_used: list[str] = field(default_factory=list)
 
 
@@ -87,6 +90,7 @@ class Agent:
         registry: ToolRegistry,
         google: GoogleGateway,
         weather: WeatherService,
+        channels: ChannelReader | None = None,
         limits: ToolLimits | None = None,
         max_tool_rounds: int = 6,
         request_timeout: float = 45.0,
@@ -98,6 +102,7 @@ class Agent:
         self._registry = registry
         self._google = google
         self._weather = weather
+        self._channels = channels
         self._limits = limits or ToolLimits()
         self._max_tool_rounds = max_tool_rounds
         self._request_timeout = request_timeout
@@ -120,6 +125,7 @@ class Agent:
             user=user,
             google=self._google,
             weather=self._weather,
+            channels=self._channels,
             limits=self._limits,
         )
         account = await self._google.account(session, user.id)
@@ -129,6 +135,7 @@ class Agent:
             account,
             google_configured=self._google.configured,
             known_facts=await facts.list_all(session, user.id),
+            news_channels=await news.list_channels(session, user.id),
         )
         past = await history.load(
             session,
@@ -205,6 +212,7 @@ class Agent:
             saved_facts=ctx.saved_facts,
             screens=ctx.screens,
             feedback_ids=ctx.feedback_ids,
+            news_digest=ctx.news_digest,
             tools_used=tools_used,
         )
 

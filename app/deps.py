@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
+from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 from aiogram import Bot
 
+from app.channels import ChannelReader
 from app.config import Settings
 from app.db.base import Database
 from app.google.gateway import GoogleGateway
 from app.llm.agent import Agent
+from app.llm.digest import DigestBuilder
 from app.llm.websearch import WebSearch
 from app.stt.transcriber import Transcriber
+from app.telegraph import Telegraph
 from app.weather import WeatherService
 
 
@@ -30,6 +34,10 @@ class Deps:
     agent: Agent
     stt: Transcriber | None = None
     web: WebSearch | None = None
+    # Новости из каналов: чтение постов, сборка сводки моделью и публикация статьи.
+    channels: ChannelReader | None = None
+    digest: DigestBuilder | None = None
+    telegraph: Telegraph | None = None
     bot_username: str | None = None
     # Реплики одного пользователя обрабатываются по очереди, чтобы не перемешать историю диалога.
     user_locks: defaultdict[int, asyncio.Lock] = field(
@@ -37,3 +45,15 @@ class Deps:
     )
     # Сообщения альбомов, которые Telegram присылает по одному и которые ждут друг друга.
     albums: dict[tuple[int, str], list[Any]] = field(default_factory=dict)
+    # Кому сейчас готовится сводка новостей, и сколько сводок готовится одновременно.
+    news_running: set[int] = field(default_factory=set)
+    news_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(2))
+    # Фоновые задачи; ссылки хранятся, чтобы сборщик мусора не оборвал их на полпути.
+    tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+
+    def spawn(self, work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        """Запускает работу в фоне: ответ пользователю её не ждёт."""
+        task = asyncio.create_task(work)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task

@@ -164,7 +164,7 @@ async def test_developer_commands_are_closed_for_users(
         await web.log_search(session, USER_ID, S22, "subscription", 0.21)
         await session.commit()
     await tg.text("/costs", user_id=ADMIN_ID)
-    assert "2 запр. на 0.40 ₽" in telegram.last_text
+    assert "За сутки: 2 на 0.40 ₽ — поиск в интернете 2 на 0.40 ₽" in telegram.last_text
 
 
 # --- разбор файлов ---

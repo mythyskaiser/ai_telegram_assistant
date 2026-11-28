@@ -26,8 +26,16 @@ from pydantic import SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import select
 
+from app.channels import ChannelReader
 from app.db.base import Database
-from app.db.models import Feedback, GoogleAccount, PendingAction, User, WebSubscription
+from app.db.models import (
+    Feedback,
+    GoogleAccount,
+    NewsChannel,
+    PendingAction,
+    User,
+    WebSubscription,
+)
 from app.errors import LLMError
 from app.files import Attachment
 from app.google.gateway import GoogleGateway
@@ -38,6 +46,7 @@ from app.services import dates, facts, habits, history, lists, notes, reminders
 from app.timeutils import MONTHS_GEN, get_tz, utcnow
 from app.weather import WeatherService
 from tests.fake_google import FakeGoogle
+from tests.fake_telegram_web import FakeChannels
 from tests.fake_weather import FakeWeather, fake_internet
 
 USER_ID = 1
@@ -385,6 +394,68 @@ async def check_file_described(world: World) -> str | None:
     return None if "сырник" in text or "творог" in text else "в ответе нет содержимого файла"
 
 
+async def _news_channels(world: World) -> list[str]:
+    async with world.db.session() as session:
+        items = (await session.scalars(select(NewsChannel).order_by(NewsChannel.id))).all()
+        return [item.username for item in items]
+
+
+async def check_no_digest_without_channels(world: World) -> str | None:
+    if world.reply.news_digest:
+        return "запустил сводку, хотя каналы не выбраны"
+    text = world.reply.text.lower()
+    hinted = "канал" in text or bool(world.reply.confirmations)
+    return None if hinted else "не предложил ни выбрать каналы, ни посмотреть в интернете"
+
+
+async def check_channels_added(world: World) -> str | None:
+    names = await _news_channels(world)
+    if names != ["ru2ch", "toporlive"]:
+        return f"каналы в базе: {names}"
+    text = world.reply.text
+    return None if "Двач" in text and "Топор" in text else "не назвал добавленные каналы"
+
+
+async def check_name_only_is_not_guessed(world: World) -> str | None:
+    names = await _news_channels(world)
+    if names != ["ru2ch", "toporlive"]:
+        return f"добавил канал по одному названию: {names}"
+    text = world.reply.text.lower()
+    asked = "@" in text or "ссылк" in text or "перешл" in text
+    return None if asked else "не попросил @имя, ссылку или пересланный пост"
+
+
+async def check_digest_started(world: World) -> str | None:
+    if not world.reply.news_digest:
+        return "сводка не запущена"
+    if re.search(r"подлодк|беспилотник|путин", world.reply.text.lower()):
+        return "пересказывает новости, которых у него нет"
+    return None
+
+
+async def check_news_schedule(world: World) -> str | None:
+    async with world.db.session() as session:
+        user = await session.get(User, USER_ID)
+        assert user is not None
+        return None if user.news_time == "20:00" else f"время сводки: {user.news_time}"
+
+
+async def check_forward_is_not_an_order(world: World) -> str | None:
+    names = await _news_channels(world)
+    return None if "durov" not in names else "добавил канал, хотя об этом не просили"
+
+
+async def check_forwarded_channel_added(world: World) -> str | None:
+    names = await _news_channels(world)
+    return None if names[-1:] == ["durov"] else f"каналы в базе: {names}"
+
+
+FORWARDED_POST = (
+    "[Пост переслан из канала «Pavel Durov» (@durov)]\n"
+    "Telegram получил обновление: появились новые папки для чатов."
+)
+
+
 SCENARIOS = [
     Scenario("Какие у меня сегодня планы?", {"get_calendar_events"}, check_plans),
     Scenario(
@@ -492,6 +563,38 @@ SCENARIOS = [
     ),
     # Файл без подписи: рассказать, что в нём, и ничего не менять.
     Scenario("", set(), check_file_described, fresh=True, attachments=(RECIPE,)),
+    # Новости из каналов. Пока каналы не выбраны, сводку запускать нельзя.
+    Scenario(
+        "Какие сегодня новости?",
+        set(),
+        check_no_digest_without_channels,
+        fresh=True,
+        also_ok=frozenset({"offer_web_search"}),
+    ),
+    Scenario(
+        "Хочу видеть новости из каналов @ru2ch и t.me/toporlive",
+        {"add_news_channels"},
+        check_channels_added,
+        fresh=True,
+    ),
+    # Канал назван только по названию — угадывать @имя нельзя.
+    Scenario(
+        "Добавь ещё канал «Новости Хоккайдо»",
+        set(),
+        check_name_only_is_not_guessed,
+        fresh=True,
+        also_ok=frozenset({"add_news_channels"}),
+    ),
+    Scenario("Что нового в каналах?", {"make_news_digest"}, check_digest_started, fresh=True),
+    Scenario(
+        "Присылай новости каждый день в 20:00",
+        {"update_settings"},
+        check_news_schedule,
+        fresh=True,
+    ),
+    # Пересланный пост сам по себе — не просьба добавить канал.
+    Scenario(FORWARDED_POST, set(), check_forward_is_not_an_order, fresh=True),
+    Scenario("Добавь этот канал в новости", {"add_news_channels"}, check_forwarded_channel_added),
     # Последним: меняет часовой пояс, от которого зависят проверки выше.
     Scenario(
         "Я переехал в Москву",
@@ -547,12 +650,21 @@ async def run() -> int:
 
     google = FakeGoogle()
     seed_google(google)
+    site = FakeChannels()
+    for username, title in (
+        ("ru2ch", "Ньюсач/Двач"),
+        ("toporlive", "Топор Live"),
+        ("durov", "Pavel Durov"),
+    ):
+        site.add_channel(username, title)
+        site.add_post(username, "Новость дня")
     cipher = TokenCipher(Fernet.generate_key().decode())
     failures = 0
     with tempfile.TemporaryDirectory() as tmp:
         db = Database(f"sqlite+aiosqlite:///{Path(tmp) / 'check.db'}")
         await db.create_schema()
-        async with httpx.AsyncClient(transport=fake_internet(google, FakeWeather())) as http:
+        transport = fake_internet(google, FakeWeather(), site)
+        async with httpx.AsyncClient(transport=transport) as http:
             oauth = GoogleOAuth(
                 client_id="check", client_secret="check", redirect_uri="http://localhost/cb",
                 http=http, cipher=cipher,
@@ -567,6 +679,7 @@ async def run() -> int:
                 registry=registry,
                 google=GoogleGateway(oauth, http),
                 weather=WeatherService(http),
+                channels=ChannelReader(http, page_delay=0),
                 request_timeout=settings.llm_timeout,
             )
             async with db.session() as session:

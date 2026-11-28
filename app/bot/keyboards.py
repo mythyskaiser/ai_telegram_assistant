@@ -16,7 +16,7 @@ from aiogram.types import (
 )
 
 from app.bot.formatting import alarm_line, habit_label, item_label
-from app.db.models import Reminder, User, UserFact, WebSubscription
+from app.db.models import NewsChannel, Reminder, User, UserFact, WebSubscription
 from app.services.dates import Upcoming
 from app.services.habits import HabitState
 from app.services.lists import Item, ListKind
@@ -29,7 +29,10 @@ BTN_TODO = "✅ Дела"
 BTN_ALARMS = "⏰ Будильники"
 BTN_HABITS = "🔥 Привычки"
 BTN_SETTINGS = "⚙️ Настройки"
-BTN_IDEA = "💡 Идея для разработчиков"
+BTN_NEWS = "📰 Новости"
+BTN_IDEA = "💡 Идея"
+# Прежняя подпись кнопки: она остаётся на клавиатурах, которые бот показал раньше.
+BTN_IDEA_OLD = "💡 Идея для разработчиков"
 
 MAX_LIST_BUTTONS = 40
 MAX_BUTTON_TEXT = 40
@@ -80,6 +83,11 @@ class SubscriptionCb(CallbackData, prefix="ws"):
     subscription_id: int
 
 
+class NewsCb(CallbackData, prefix="nw"):
+    action: str  # digest — собрать сводку сейчас, remove — убрать канал
+    channel_id: int = 0
+
+
 class EveningCb(CallbackData, prefix="ev"):
     action: str  # habits | move | plan
 
@@ -90,8 +98,8 @@ def main_menu() -> ReplyKeyboardMarkup:
             [KeyboardButton(text=BTN_TODAY), KeyboardButton(text=BTN_WEEK)],
             [KeyboardButton(text=BTN_MAIL), KeyboardButton(text=BTN_SHOP)],
             [KeyboardButton(text=BTN_TODO), KeyboardButton(text=BTN_ALARMS)],
-            [KeyboardButton(text=BTN_HABITS), KeyboardButton(text=BTN_SETTINGS)],
-            [KeyboardButton(text=BTN_IDEA)],
+            [KeyboardButton(text=BTN_HABITS), KeyboardButton(text=BTN_NEWS)],
+            [KeyboardButton(text=BTN_SETTINGS), KeyboardButton(text=BTN_IDEA)],
         ],
         resize_keyboard=True,
         input_field_placeholder="Спроси или попроси что-нибудь…",
@@ -269,6 +277,28 @@ def subscriptions_keyboard(items: Sequence[WebSubscription]) -> InlineKeyboardMa
             for item in items[:MAX_LIST_BUTTONS]
         ]
     )
+
+
+def news_keyboard(channels: Sequence[NewsChannel]) -> InlineKeyboardMarkup | None:
+    if not channels:
+        return None
+    rows = [
+        [
+            InlineKeyboardButton(
+                text="📰 Сводка сейчас", callback_data=NewsCb(action="digest").pack()
+            )
+        ]
+    ]
+    rows += [
+        [
+            InlineKeyboardButton(
+                text=_short(f"❌ {item.title}"),
+                callback_data=NewsCb(action="remove", channel_id=item.id).pack(),
+            )
+        ]
+        for item in channels
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def evening_keyboard(*, habits_left: bool, can_move: bool) -> InlineKeyboardMarkup | None:

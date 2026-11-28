@@ -60,6 +60,12 @@ class User(Base):
     event_reminders_enabled: Mapped[bool] = mapped_column(default=True)
     reminder_lead_minutes: Mapped[int] = mapped_column(default=30)
 
+    # Новости из каналов: время ежедневной сводки (None — только по запросу) и момент
+    # последней сводки, с которого отсчитывается следующая.
+    news_time: Mapped[str | None] = mapped_column(String(5))
+    news_last_sent: Mapped[dt.date | None] = mapped_column(Date)
+    news_last_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
+
     work_calendar_id: Mapped[str | None] = mapped_column(String(255))
     work_calendar_name: Mapped[str | None] = mapped_column(String(255))
     family_calendar_id: Mapped[str | None] = mapped_column(String(255))
@@ -298,3 +304,31 @@ class WebSearchLog(Base):
     source: Mapped[str] = mapped_column(String(16))  # button | subscription
     cost: Mapped[float | None] = mapped_column()  # в рублях, если провайдер сообщил
     created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
+class NewsChannel(Base):
+    """Публичный Telegram-канал, из которого пользователь хочет получать новости."""
+
+    __tablename__ = "news_channels"
+    __table_args__ = (UniqueConstraint("user_id", "username"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    username: Mapped[str] = mapped_column(String(64))  # @имя без «@», как у самого канала
+    title: Mapped[str] = mapped_column(String(255))
+    # Номер самого свежего поста, который уже попал в сводку. Следующая сводка берёт посты
+    # с большим номером: это точнее времени, которое у постов округлено до секунды, и не
+    # теряет посты, появившиеся на странице канала с опозданием.
+    last_post: Mapped[int | None] = mapped_column()
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
+class AppState(Base):
+    """Служебные значения самого бота, не относящиеся к отдельному пользователю."""
+
+    __tablename__ = "app_state"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text)

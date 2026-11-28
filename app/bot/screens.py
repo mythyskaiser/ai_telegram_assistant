@@ -35,6 +35,7 @@ ScreenName = Literal[
     "memory",
     "settings",
     "subscriptions",
+    "news",
 ]
 SCREEN_NAMES: tuple[str, ...] = get_args(ScreenName)
 
@@ -82,6 +83,8 @@ async def send_screen(deps: Deps, session: AsyncSession, user: User, name: str) 
         text, keyboard = await views.settings_view(deps, session, user)
     elif name == "subscriptions":
         text, keyboard = await views.subscriptions_view(deps, session, user)
+    elif name == "news":
+        text, keyboard = await views.news_view(deps, session, user)
     else:
         return
     await send_html(deps.bot, user.id, text, keyboard)

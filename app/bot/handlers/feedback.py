@@ -13,11 +13,12 @@ from aiogram.types import ForceReply, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot.formatting import esc
-from app.bot.keyboards import BTN_IDEA
+from app.bot.keyboards import BTN_IDEA, BTN_IDEA_OLD
 from app.db.models import Feedback, User
 from app.deps import Deps
 from app.services import feedback, web
 from app.services.feedback import DAILY_LIMIT, FeedbackLimit
+from app.services.news import SOURCE_REQUEST, SOURCE_SCHEDULE
 from app.services.users import tz_of
 from app.timeutils import utcnow
 
@@ -31,6 +32,7 @@ ASK_FOR_IDEA = (
     "<i>Можно и просто сказать в разговоре: «передай разработчикам, что…»</i>"
 )
 THANKS = "Спасибо! Передал разработчикам. Если они ответят, я пришлю ответ сюда."
+NEWS_SOURCES = (SOURCE_REQUEST, SOURCE_SCHEDULE)
 LIMIT_REACHED = f"За сутки уже отправлено {DAILY_LIMIT} обращений — это предел. Напиши завтра 🙏"
 
 
@@ -94,7 +96,7 @@ async def cmd_idea(
         await message.answer(ASK_FOR_IDEA, reply_markup=ForceReply(selective=True))
 
 
-@router.message(F.text == BTN_IDEA)
+@router.message(F.text.in_({BTN_IDEA, BTN_IDEA_OLD}))
 async def btn_idea(message: Message) -> None:
     await message.answer(ASK_FOR_IDEA, reply_markup=ForceReply(selective=True))
 
@@ -168,17 +170,23 @@ async def cmd_ideas(message: Message, deps: Deps, session: AsyncSession, user: U
 
 @router.message(Command("costs"))
 async def cmd_costs(message: Message, deps: Deps, session: AsyncSession) -> None:
-    """Расходы на поиск в интернете — только для разработчиков."""
+    """Расходы на поиск в интернете и сводки новостей — только для разработчиков."""
     if not _is_admin(message, deps):
         await message.answer("Эта команда доступна только разработчикам бота.")
         return
     now = utcnow()
-    day_count, day_cost = await web.spending(session, now - dt.timedelta(days=1))
-    month_count, month_cost = await web.spending(session, now - dt.timedelta(days=30))
-    await message.answer(
-        "🔎 <b>Поиск в интернете</b>\n\n"
-        f"За сутки: {day_count} запр. на {day_cost:.2f} ₽\n"
-        f"За 30 дней: {month_count} запр. на {month_cost:.2f} ₽\n\n"
-        f"<i>Модель поиска: {esc(deps.settings.web_search_model)}. Считаются поиски по кнопке и "
-        "сводки по подпискам; обычные ответы ассистента сюда не входят.</i>"
-    )
+    lines = ["💸 <b>Платные запросы</b>", ""]
+    for title, period in (("За сутки", 1), ("За 30 дней", 30)):
+        since = now - dt.timedelta(days=period)
+        count, cost = await web.spending(session, since)
+        news_count, news_cost = await web.spending(session, since, NEWS_SOURCES)
+        lines.append(
+            f"{title}: {count} на {cost:.2f} ₽ — поиск в интернете {count - news_count} на "
+            f"{cost - news_cost:.2f} ₽, сводки новостей {news_count} на {news_cost:.2f} ₽"
+        )
+    lines += [
+        "",
+        f"<i>Поиск — модель {esc(deps.settings.web_search_model)}, новости — "
+        f"{esc(deps.settings.news_model)}. Обычные ответы ассистента сюда не входят.</i>",
+    ]
+    await message.answer("\n".join(lines))
