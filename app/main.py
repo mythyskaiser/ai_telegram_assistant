@@ -203,6 +203,7 @@ def main() -> None:
         for error in exc.errors():
             name = str(error["loc"][0]).upper() if error["loc"] else "настройки"
             reason = "не задано" if error["type"] == "missing" else error["msg"]
+            reason = reason.removeprefix("Value error, ")
             print(f"  {name}: {reason}", file=sys.stderr)
         sys.exit(1)
     try:

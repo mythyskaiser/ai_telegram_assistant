@@ -218,3 +218,16 @@ def test_long_message_is_split_on_line_breaks() -> None:
     parts = split_message(text, limit=500)
     assert all(len(p) <= 500 for p in parts)
     assert "\n".join(parts) == text
+
+
+def test_user_id_lists_accept_only_numbers() -> None:
+    from pydantic import ValidationError
+
+    from app.config import Settings
+
+    settings = Settings(_env_file=None, admin_user_ids="111; 222,", allowed_user_ids="")
+    assert settings.admin_user_ids == [111, 222] and settings.allowed_user_ids == []
+    # Имя вместо числа — частая ошибка: бот не стартует и объясняет, что нужно.
+    for name in ("admin_user_ids", "allowed_user_ids"):
+        with pytest.raises(ValidationError, match="Нужен числовой Telegram ID, а не @имя"):
+            Settings(_env_file=None, **{name: "@someone"})

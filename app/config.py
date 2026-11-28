@@ -90,9 +90,22 @@ class Settings(BaseSettings):
     @field_validator("allowed_user_ids", "admin_user_ids", mode="before")
     @classmethod
     def _split_ids(cls, value: object) -> object:
-        if isinstance(value, str):
-            return [int(part) for part in value.replace(";", ",").split(",") if part.strip()]
-        return value
+        if not isinstance(value, str):
+            return value
+        ids = []
+        for part in value.replace(";", ",").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if not part.isdigit():
+                # Чаще всего сюда пишут @имя. Оно не годится: имя можно сменить, и тогда его
+                # займёт кто-то другой, а числовой ID у человека один навсегда.
+                raise ValueError(
+                    f"«{part}» — не число. Нужен числовой Telegram ID, а не @имя. Чтобы узнать "
+                    "свой ID, оставь это значение пустым, запусти бота и напиши ему /id"
+                )
+            ids.append(int(part))
+        return ids
 
     @field_validator("default_timezone")
     @classmethod
