@@ -27,6 +27,7 @@ os.environ.setdefault("TOKEN_ENCRYPTION_KEY", Fernet.generate_key().decode())
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.base import BaseSession
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.methods import TelegramMethod
 from aiogram.types import Chat, Message
 from aiogram.types import File as TgFile
@@ -67,14 +68,22 @@ class FakeTelegram(BaseSession):
         super().__init__()
         self.calls: list[TelegramMethod[Any]] = []
         self.files: dict[str, bytes] = {}  # содержимое файлов по file_id — для скачивания
+        self.blocked: set[int] = set()  # кто заблокировал бота: им сообщения не доходят
+        self.flood_once: dict[int, int] = {}  # кому Telegram один раз велит подождать N секунд
         self._ids = itertools.count(5000)
 
     async def close(self) -> None:
         pass
 
     async def make_request(self, bot: Bot, method: TelegramMethod[Any], timeout: Any = None) -> Any:
-        self.calls.append(method)
         name = type(method).__name__
+        chat_id = getattr(method, "chat_id", None)
+        if name == "SendMessage" and chat_id in self.blocked:
+            raise TelegramForbiddenError(method, "Forbidden: bot was blocked by the user")
+        if name == "SendMessage" and chat_id in self.flood_once:
+            wait = self.flood_once.pop(chat_id)
+            raise TelegramRetryAfter(method, "Flood control exceeded", retry_after=wait)
+        self.calls.append(method)
         if name in ("SendMessage", "EditMessageText", "EditMessageReplyMarkup"):
             return Message(
                 message_id=next(self._ids),
@@ -142,12 +151,15 @@ class UpdateFactory:
         reply_to: int | None = None,
         reply_to_text: str = "…",
         forwarded_from: tuple[str | None, str] | None = None,
+        entities: list[dict[str, Any]] | None = None,
     ) -> None:
         """Текстовое сообщение; `reply_to` — id сообщения бота, на которое это ответ.
 
         `forwarded_from` — (@имя, название) канала, из которого пост переслан.
         """
         extra: dict[str, Any] = {"text": text}
+        if entities:
+            extra["entities"] = entities  # оформление: жирный, ссылки, сама команда
         if forwarded_from is not None:
             username, title = forwarded_from
             chat = {"id": -1001234567890, "type": "channel", "title": title}

@@ -111,7 +111,7 @@ async def on_idea_reply(message: Message, deps: Deps, session: AsyncSession, use
 
 
 def _is_admin(message: Message, deps: Deps) -> bool:
-    return message.from_user is not None and message.from_user.id in deps.settings.admin_user_ids
+    return deps.is_admin(message.from_user.id if message.from_user else None)
 
 
 async def is_reply_to_feedback(

@@ -6,6 +6,8 @@ import datetime as dt
 from collections.abc import Sequence
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import User
@@ -25,11 +27,26 @@ async def get_or_create(
     if user is None:
         user = User(id=user_id, first_name=first_name, username=username, timezone=default_timezone)
         session.add(user)
-        await session.flush()
+        try:
+            await session.flush()
+        except IntegrityError:
+            # Первые два сообщения нового человека пришли одновременно, и запись о нём уже
+            # создал соседний обработчик. Берём её вместо ошибки.
+            await session.rollback()
+            user = await session.get(User, user_id)
+            if user is None:
+                raise
+            return user, False
         return user, True
     if user.first_name != first_name or user.username != username:
         user.first_name, user.username = first_name, username
     return user, False
+
+
+async def ids_except(session: AsyncSession, user_id: int) -> list[int]:
+    """Все, кто пользовался ботом, кроме указанного человека: получатели оповещения."""
+    stmt = select(User.id).where(User.id != user_id).order_by(User.created_at, User.id)
+    return list((await session.scalars(stmt)).all())
 
 
 def tz_of(user: User) -> ZoneInfo:

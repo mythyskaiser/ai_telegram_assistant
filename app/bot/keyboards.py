@@ -55,6 +55,11 @@ class ConfirmCb(CallbackData, prefix="cf"):
     ok: bool
 
 
+class BroadcastCb(CallbackData, prefix="bc"):
+    action_id: str
+    send: bool  # True — отправить всем, False — отмена
+
+
 class CalendarPickCb(CallbackData, prefix="cal"):
     action_id: str
     index: int  # -1 — создать новый календарь
@@ -186,6 +191,24 @@ def confirm_keyboard(action_id: str, yes: str, no: str) -> InlineKeyboardMarkup:
                 ),
                 InlineKeyboardButton(
                     text=no, callback_data=ConfirmCb(action_id=action_id, ok=False).pack()
+                ),
+            ]
+        ]
+    )
+
+
+def broadcast_keyboard(action_id: str, recipients: int) -> InlineKeyboardMarkup:
+    """Кнопки под предпросмотром оповещения; на кнопке отправки — число получателей."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"📣 Отправить всем ({recipients})",
+                    callback_data=BroadcastCb(action_id=action_id, send=True).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="Отмена",
+                    callback_data=BroadcastCb(action_id=action_id, send=False).pack(),
                 ),
             ]
         ]

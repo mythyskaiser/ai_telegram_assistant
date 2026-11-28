@@ -51,6 +51,10 @@ class Deps:
     # Фоновые задачи; ссылки хранятся, чтобы сборщик мусора не оборвал их на полпути.
     tasks: set[asyncio.Task[Any]] = field(default_factory=set)
 
+    def is_admin(self, user_id: int | None) -> bool:
+        """Разработчик ли это: ему приходят идеи пользователей и доступны оповещения."""
+        return user_id is not None and user_id in self.settings.admin_user_ids
+
     def spawn(self, work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
         """Запускает работу в фоне: ответ пользователю её не ждёт."""
         task = asyncio.create_task(work)

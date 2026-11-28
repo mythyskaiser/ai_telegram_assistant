@@ -11,6 +11,7 @@ from aiogram.types import BotCommand, ErrorEvent
 from app.bot.handlers import (
     agenda,
     alarms,
+    broadcast,
     chat,
     confirm,
     feedback,
@@ -60,6 +61,7 @@ _private.include_routers(
     life.router,
     news.router,
     feedback.router,
+    broadcast.router,
     google.router,
     settings.router,
     confirm.router,

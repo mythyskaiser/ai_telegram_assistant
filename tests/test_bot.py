@@ -517,3 +517,14 @@ async def test_connect_message_explains_ngrok_warning_page(
     assert "ERR_NGROK_6024" in shown and "Visit Site" in shown and "не ошибка" in shown
     link = buttons(telegram.of("SendMessage")[-1])[0].url
     assert parse_qs(urlsplit(link).query)["redirect_uri"] == [deps.google.oauth.redirect_uri]
+
+
+async def test_two_first_messages_at_once_do_not_break_a_new_user(
+    deps: Deps, tg: UpdateFactory, telegram: FakeTelegram
+) -> None:
+    # Telegram отдаёт сообщения пачкой, и бот обрабатывает их одновременно: новый человек,
+    # написавший два сообщения подряд, не должен получить ошибку на второе.
+    for new_user in range(7000, 7005):
+        await asyncio.gather(tg.text("/id", user_id=new_user), tg.text("/id", user_id=new_user))
+        texts = [call.text for call in telegram.sent_to(new_user)]
+        assert texts == [f"Твой Telegram ID: <code>{new_user}</code>"] * 2
