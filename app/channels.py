@@ -34,6 +34,7 @@ _LINK_RE = re.compile(
     r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/(?:s/)?(?P<name>[^/?#\s]+)",
     re.IGNORECASE,
 )
+_PHOTO_RE = re.compile(r"background-image:\s*url\('(https://[^'\s]+)'\)")
 _DOMAIN_RE = re.compile(r"^tg://resolve\?domain=(?P<name>[A-Za-z0-9_]+)", re.IGNORECASE)
 # Пути t.me, которые выглядят как имя, но каналом не являются.
 _RESERVED = {"joinchat", "addstickers", "addemoji", "share", "c", "s", "proxy", "login", "iv"}
@@ -61,6 +62,7 @@ class Post:
     number: int
     when: dt.datetime  # UTC
     text: str
+    photo: str | None = None  # адрес первой фотографии поста, если она есть
 
     @property
     def url(self) -> str:
@@ -90,6 +92,7 @@ class _RawPost:
     parts: list[str] = field(default_factory=list)
     when: str | None = None
     text_done: bool = False
+    photo: str | None = None
 
 
 class _PageParser(HTMLParser):
@@ -98,6 +101,10 @@ class _PageParser(HTMLParser):
     Текст поста лежит в блоке с классом `js-message_text`. Рядом бывает блок
     `js-message_reply_text` — цитата поста, на который отвечают; его брать нельзя. У постов
     с несколькими фото блок текста вложен сам в себя, поэтому считается глубина вложенности.
+
+    Фотография поста — ссылка с классом `tgme_widget_message_photo_wrap`, адрес картинки
+    записан в её стиле. Миниатюры в цитатах, заставки видео и картинки предпросмотра ссылок
+    имеют другие классы и за фото поста не считаются.
     """
 
     def __init__(self) -> None:
@@ -124,6 +131,10 @@ class _PageParser(HTMLParser):
         elif tag == "div" and "js-message_text" in classes and self.posts:
             if not self.posts[-1].text_done:
                 self._text_depth = 1
+        elif tag == "a" and "tgme_widget_message_photo_wrap" in classes and self.posts:
+            match = _PHOTO_RE.search(values.get("style") or "")
+            if match and self.posts[-1].photo is None:
+                self.posts[-1].photo = match.group(1)
         elif tag == "a" and "tgme_widget_message_date" in classes:
             self._in_date = True
         elif tag == "time" and self._in_date and self.posts:
@@ -158,7 +169,9 @@ def parse_page(page: str) -> tuple[str | None, list[Post]]:
         except ValueError:
             continue
         text = " ".join("".join(raw.parts).split())
-        posts.append(Post(channel=username, number=int(number), when=when, text=text))
+        posts.append(
+            Post(channel=username, number=int(number), when=when, text=text, photo=raw.photo)
+        )
     return parser.title, posts
 
 

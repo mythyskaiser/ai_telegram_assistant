@@ -36,7 +36,7 @@ from tests.conftest import (
     FakeTelegram,
     UpdateFactory,
 )
-from tests.fake_telegram_web import FakeChannels, FakeTelegraph
+from tests.fake_telegram_web import CDN, FakeChannels, FakeTelegraph
 
 
 def buttons(method: Any) -> list[Any]:
@@ -70,8 +70,8 @@ async def digest_logs(deps: Deps) -> list[WebSearchLog]:
         return list((await session.scalars(select(WebSearchLog))).all())
 
 
-def post(channel: str, number: int, text: str = "Новость") -> Post:
-    return Post(channel=channel, number=number, when=utcnow(), text=text)
+def post(channel: str, number: int, text: str = "Новость", photo: str | None = None) -> Post:
+    return Post(channel=channel, number=number, when=utcnow(), text=text, photo=photo)
 
 
 # --- ссылки на каналы ---
@@ -110,18 +110,24 @@ def test_private_links_and_plain_names_are_refused(reference: str, reason: str) 
 def test_page_markup_is_parsed(site: FakeChannels) -> None:
     site.add_channel("toporlive", "Топор Live")
     site.add_post("toporlive", "", service=True, minutes_ago=600)
-    plain = site.add_post("toporlive", "В Киеве отключили свет\nПодробности позже", minutes_ago=30)
+    plain = site.add_post(
+        "toporlive", "В Киеве отключили свет\nПодробности позже", minutes_ago=30,
+        photo=f"{CDN}/blackout.jpg",
+    )  # fmt: skip
     site.add_post(
         "toporlive", "Сбили 462 беспилотника", minutes_ago=20, reply_quote="Сбиты десять дронов"
     )
-    site.add_post("toporlive", "Фото с места событий", minutes_ago=10, grouped=True)
+    site.add_post(
+        "toporlive", "Фото с места событий", minutes_ago=10, grouped=True, photo=f"{CDN}/first.jpg"
+    )
+    site.add_post("toporlive", "Видео и ссылка", minutes_ago=5, video=True, link_preview=True)
     page = site.handle(httpx.Request("GET", "https://t.me/s/toporlive")).text
 
     title, posts = parse_page(page)
     assert title == "Топор Live"
     # Служебная запись «Channel created» постом не считается.
-    assert [p.number for p in posts] == [102, 103, 104]
-    first, reply, album = posts
+    assert [p.number for p in posts] == [102, 103, 104, 105]
+    first, reply, album, video = posts
     assert first.text == "⚡️В Киеве отключили свет Подробности позже Подписаться"
     assert first.url == "https://t.me/toporlive/102" and first.channel == "toporlive"
     assert abs((first.when - plain.when).total_seconds()) < 1 and first.when.tzinfo is not None
@@ -129,6 +135,11 @@ def test_page_markup_is_parsed(site: FakeChannels) -> None:
     assert reply.text == "⚡️Сбили 462 беспилотника Подписаться"
     # У поста с несколькими фото блок текста вложен сам в себя — текст не задваивается.
     assert album.text == "⚡️Фото с места событий Подписаться"
+    # Фото поста — его собственная картинка, у альбома — первая. Миниатюра в цитате, заставка
+    # видео и картинка предпросмотра ссылки за фото не считаются.
+    assert first.photo == f"{CDN}/blackout.jpg" and album.photo == f"{CDN}/first.jpg"
+    assert reply.photo is None and video.photo is None
+    assert video.text.startswith("⚡️Видео и ссылка Подписаться")
 
 
 async def test_reader_pages_back_only_as_far_as_the_period(deps: Deps, site: FakeChannels) -> None:
@@ -217,17 +228,28 @@ def test_model_answer_is_validated() -> None:
     assert render_posts(posts[:2], {"a": "Канал А"}) == "[1] (Канал А) Первая\n\n[2] (b) Вторая"
 
 
-def make_stories(count: int) -> list[Story]:
+def make_stories(count: int, *, photos: bool = False) -> list[Story]:
+    """Сюжеты из трёх постов. С `photos` у каждого чётного сюжета есть фото во втором посте."""
     sections = ("Политика", "Мир", "Общество")
     return [
         Story(
             title=f"Сюжет {index}",
             summary="Короткое изложение новости нейтральным языком, с подробностями. " * 2,
             section=sections[index % 3],
-            posts=(post("alpha", index + 1), post("beta", index + 500), post("alpha", index + 2)),
+            posts=(
+                post("alpha", index + 1),
+                post("beta", index + 500, photo=PHOTO.format(index) if photos else None),
+                post("alpha", index + 2, photo=f"{CDN}/later.jpg" if photos else None),
+            )
+            if index % 2 == 0
+            else (post("alpha", index + 1), post("beta", index + 500)),
         )
         for index in range(count)
     ]
+
+
+# Настоящие адреса фотографий Telegram длиной 375 знаков — от этого зависит размер страницы.
+PHOTO = CDN + "/" + "x" * 330 + "-{:04d}.jpg"
 
 
 def flat(content: list[Any]) -> str:
@@ -266,6 +288,37 @@ def test_article_puts_main_first_and_fills_the_rest_of_the_page() -> None:
     tiny = compose_article(stories, titles, intro="Каналы.", main_count=25, budget=3_000)
     assert 1 <= len(tiny.main) < 25 and tiny.extra == [] and tiny.dropped == 60 - len(tiny.main)
     assert content_size(tiny.content) <= 3_000
+
+
+def test_article_shows_the_photo_of_the_original_post() -> None:
+    stories = make_stories(60, photos=True)
+    titles = {"alpha": "Альфа", "beta": "Бета"}
+    article = compose_article(stories, titles, intro="Каналы: Альфа, Бета.", main_count=25)
+    content = article.content
+    tags = [item["tag"] for item in content]
+    # Главное: заголовок, картинка (если у поста есть фото) и текст — подряд, как в ленте.
+    assert tags[:7] == ["p", "h3", "h4", "figure", "p", "h4", "p"]
+    assert content[3] == {
+        "tag": "figure",
+        # Берётся первое фото среди постов сюжета, а не каждое.
+        "children": [{"tag": "img", "attrs": {"src": PHOTO.format(0)}}],
+    }
+    assert "Сюжет 1" in flat(content[5]) and "figure" not in flat(content[5:7])
+    # В «Ещё новости» картинка тоже стоит прямо перед своим сюжетом.
+    start = next(i for i, item in enumerate(content) if item.get("children") == ["Ещё новости"])
+    assert tags[start : start + 3] == ["h3", "h4", "p"]  # сюжет 27 — без фото
+    position = next(i for i, item in enumerate(content) if "Сюжет 30. " in flat(item))
+    assert position > start and content[position - 1]["children"][0]["attrs"]["src"] == (
+        PHOTO.format(30)
+    )
+    shown = len(article.main) + len(article.extra)
+    pictures = [item for item in content if item["tag"] == "figure"]
+    assert len(pictures) == sum(1 for s in stories[:shown] if any(p.photo for p in s.posts))
+    # Картинки занимают место: страница не превышает предел, лишнее отброшено с конца.
+    assert content_size(content) <= runner.ARTICLE_BUDGET
+    assert article.dropped == 60 - shown and article.extra == stories[25:shown]
+    # Адрес одной картинки с обвязкой — около 430 байт.
+    assert 400 < content_size([pictures[0]]) < 460
 
 
 def test_period_label() -> None:
@@ -398,7 +451,9 @@ async def test_digest_by_request_becomes_an_article(
     await subscribe(deps, site, ("ru2ch", "Ньюсач/Двач"), ("toporlive", "Топор Live"))
     site.add_post("ru2ch", "Старая новость", minutes_ago=30 * 60)  # старше суток
     site.add_post("ru2ch", "Подлодка «Пермь» вошла в состав флота", minutes_ago=90)
-    site.add_post("toporlive", "Флот принял подлодку «Пермь»", minutes_ago=80)
+    site.add_post(
+        "toporlive", "Флот принял подлодку «Пермь»", minutes_ago=80, photo=f"{CDN}/perm.jpg"
+    )
     site.add_post("toporlive", "Розыгрыш: подпишись и выиграй", minutes_ago=60)
     site.add_post("ru2ch", "В Киеве отключили свет", minutes_ago=10)
     # Модель склеила одну новость из двух каналов и отбросила рекламу.
@@ -440,6 +495,9 @@ async def test_digest_by_request_becomes_an_article(
         "https://t.me/ru2ch/102", "https://t.me/toporlive/101", "https://t.me/ru2ch/103",
     ]  # fmt: skip
     assert "Розыгрыш" not in text
+    # Фото исходного поста стоит между заголовком и текстом сюжета; сюжет без фото — без него.
+    assert telegraph.images() == [f"{CDN}/perm.jpg"]
+    assert telegraph.tags() == ["p", "h3", "h4", "figure", "p", "h4", "p"]
 
     # Сообщение: заголовки и ссылка, по которой Telegram откроет статью у себя.
     message = telegram.of("SendMessage")[-1]
@@ -568,6 +626,55 @@ async def test_article_falls_back_to_messages_when_telegraph_is_down(
     assert '<a href="https://t.me/ru2ch/101">Ньюсач/Двач</a>' in text
     assert "Страницу со статьёй создать не удалось" in text
     assert len(await digest_logs(deps)) == 1  # модель отработала — сводка учтена
+
+
+async def test_mirror_is_used_when_the_main_address_is_blocked(
+    deps: Deps, telegram: FakeTelegram, site: FakeChannels, telegraph: FakeTelegraph, user: User,
+    caplog: pytest.LogCaptureFixture,
+) -> None:  # fmt: skip
+    await subscribe(deps, site, ("ru2ch", "Ньюсач/Двач"))
+    site.add_post("ru2ch", "Новость")
+    telegraph.unreachable = {"api.telegra.ph"}  # так бывает у провайдеров, закрывших сайт
+    assert await runner.run_digest(deps, USER_ID, "request") is True
+    # Статья опубликована через зеркало, и ссылка ведёт на его домен.
+    assert '<a href="https://graph.org/Novosti-11-28-1">Читать статью</a>' in telegram.last_text
+    assert telegraph.hosts == ["api.telegra.ph", "api.graph.org", "api.graph.org"]
+
+    # Дальше бот сразу идёт на зеркало и не ждёт основной адрес.
+    telegraph.hosts.clear()
+    site.add_post("ru2ch", "Ещё новость", minutes_ago=0)
+    assert await runner.run_digest(deps, USER_ID, "request") is True
+    assert telegraph.hosts == ["api.graph.org"]
+
+    # Закрыты оба адреса: главное приходит сообщениями, а в журнале видно, что не ответило.
+    telegraph.unreachable = {"api.telegra.ph", "api.graph.org"}
+    site.add_post("ru2ch", "Третья новость", minutes_ago=0)
+    assert await runner.run_digest(deps, USER_ID, "request") is True
+    assert "Страницу со статьёй создать не удалось" in telegram.last_text
+    assert "api.graph.org: ConnectTimeout; api.telegra.ph: ConnectTimeout" in caplog.text
+
+
+async def test_provider_stub_page_counts_as_unreachable(
+    deps: Deps, telegraph: FakeTelegraph
+) -> None:
+    # Вместо ответа сервиса провайдер отдаёт свою страницу «доступ ограничен».
+    telegraph.stubbed = {"api.telegra.ph"}
+    client = Telegraph(deps.http)
+    token = await client.create_account("assistant", "")
+    url = await client.create_page(token, title="t", content=[node("p", "текст")])
+    assert url.startswith("https://graph.org/")
+    # Отказ самого сервиса — не повод идти на зеркало: ответ у него будет тот же.
+    telegraph.stubbed = set()
+    hosts_before = len(telegraph.hosts)
+    with pytest.raises(TelegraphError, match="ACCESS_TOKEN_INVALID"):
+        await client.create_page("чужой", title="t", content=[node("p", "текст")])
+    assert len(telegraph.hosts) == hosts_before + 1
+
+    # С прокси запросы идут через него, а не напрямую: до подставного сервиса они не доходят.
+    through_proxy = Telegraph(deps.http, proxy="http://127.0.0.1:9")
+    with pytest.raises(TelegraphError, match="сервис не отвечает"):
+        await through_proxy.create_account("assistant", "")
+    assert len(telegraph.hosts) == hosts_before + 1
 
 
 async def test_telegraph_account_is_created_once_and_kept_encrypted(

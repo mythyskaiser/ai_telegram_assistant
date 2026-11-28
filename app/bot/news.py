@@ -88,6 +88,14 @@ def _sources(story: Story, titles: Mapping[str, str]) -> list[Node]:
     return nodes
 
 
+def _picture(story: Story) -> list[Node]:
+    """Картинка сюжета — первая фотография из его постов. Сюжет без фото идёт без картинки."""
+    for post in story.posts:
+        if post.photo:
+            return [node("figure", node("img", src=post.photo))]
+    return []
+
+
 def compose_article(
     stories: Sequence[Story],
     titles: Mapping[str, str],
@@ -99,8 +107,10 @@ def compose_article(
     """Собирает страницу: сначала главное, затем остальные сюжеты — пока хватает места.
 
     Сюжеты приходят упорядоченными по значимости. Первые `main_count` идут в раздел
-    «Главное» целиком, остальные — короткими пунктами по рубрикам. Что не поместилось в
-    предел страницы, отбрасывается с конца, а в статье остаётся строка о том, сколько их.
+    «Главное», остальные — следом по рубрикам. У сюжета, в исходном посте которого есть
+    фотография, она стоит перед текстом, так что статью можно листать как ленту. Что не
+    поместилось в предел страницы, отбрасывается с конца, а в статье остаётся строка о том,
+    сколько их.
     """
     main = list(stories[:main_count])
     rest = list(stories[main_count:])
@@ -109,18 +119,20 @@ def compose_article(
         content: list[Node] = [node("p", node("i", intro)), node("h3", "Главное")]
         for story in main:
             content.append(node("h4", story.title))
+            content += _picture(story)
             content.append(node("p", f"{story.summary} ", node("i", *_sources(story, titles))))
         if extra:
             content.append(node("h3", "Ещё новости"))
             for section in SECTIONS:
-                items = [
-                    node("li", node("b", f"{s.title}. "), f"{s.summary} ", *_sources(s, titles))
-                    for s in extra
-                    if s.section == section
-                ]
+                items = [s for s in extra if s.section == section]
                 if items:
                     content.append(node("h4", section))
-                    content.append(node("ul", *items))
+                for story in items:
+                    content += _picture(story)
+                    sources = node("i", *_sources(story, titles))
+                    content.append(
+                        node("p", node("b", f"{story.title}. "), f"{story.summary} ", sources)
+                    )
         if dropped:
             word = plural(dropped, "сюжет", "сюжета", "сюжетов")
             content.append(node("p", node("i", f"Ещё {dropped} {word} не поместились в статью.")))
@@ -259,7 +271,11 @@ async def _publish(deps: Deps, title: str, content: list[Node]) -> str | None:
             token = await _telegraph_token(deps, renew=True)
             return await deps.telegraph.create_page(token, title=title, content=content)
     except TelegraphError as exc:
-        log.warning("не удалось опубликовать статью в Telegraph: %s", exc)
+        log.warning(
+            "не удалось опубликовать статью в Telegraph: %s. Проверить адреса сервиса с этого "
+            "компьютера: python -m scripts.check_news --telegraph",
+            exc,
+        )
         return None
 
 

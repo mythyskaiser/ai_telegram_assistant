@@ -9,13 +9,20 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 from app.errors import AssistantError
 
-API_URL = "https://api.telegra.ph"
+# Основной адрес и официальное зеркало. Зеркало — тот же сервис: принимает те же токены, а
+# опубликованная страница открывается на обоих доменах (проверено 28.11.2026). Оно нужно
+# там, где telegra.ph закрыт провайдером: с такого компьютера основной адрес не отвечает.
+API_URLS = ("https://api.telegra.ph", "https://api.graph.org")
+# Недоступный адрес должен отвалиться быстро, чтобы успеть попробовать зеркало.
+TIMEOUT = httpx.Timeout(20.0, connect=6.0)
 # Предел размера содержимого страницы. Проверено 28.11.2026: 65 277 байт JSON в UTF-8
 # принимаются, 65 871 — уже нет (CONTENT_TOO_BIG). Считается именно длина строки в байтах.
 MAX_CONTENT_BYTES = 64 * 1024
@@ -52,20 +59,46 @@ def content_size(content: list[Node]) -> int:
 
 
 class Telegraph:
-    def __init__(self, http: httpx.AsyncClient) -> None:
+    def __init__(
+        self,
+        http: httpx.AsyncClient,
+        *,
+        api_urls: Sequence[str] = API_URLS,
+        proxy: str | None = None,
+    ) -> None:
+        """`proxy` — адрес прокси, через который ходить в Telegraph, если он закрыт в сети."""
         self._http = http
+        self._api_urls = list(api_urls)
+        self._proxy = proxy or None
+
+    async def _post(self, url: str, data: dict[str, str]) -> httpx.Response:
+        if self._proxy is None:
+            return await self._http.post(url, data=data, timeout=TIMEOUT)
+        # Через прокси идут только запросы к Telegraph, остальным сервисам он не нужен.
+        async with httpx.AsyncClient(proxy=self._proxy, timeout=TIMEOUT) as client:
+            return await client.post(url, data=data)
 
     async def _call(self, method: str, **data: str) -> dict[str, Any]:
-        try:
-            response = await self._http.post(f"{API_URL}/{method}", data=data, timeout=30)
-            payload = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            raise TelegraphError("сервис не отвечает") from exc
-        if not isinstance(payload, dict) or not payload.get("ok"):
-            error = payload.get("error") if isinstance(payload, dict) else None
-            raise TelegraphError(str(error or f"HTTP {response.status_code}"))
-        result = payload.get("result")
-        return result if isinstance(result, dict) else {}
+        problems = []
+        for api_url in list(self._api_urls):
+            try:
+                response = await self._post(f"{api_url}/{method}", data)
+                payload = response.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                # Адрес не отвечает из этой сети либо вместо ответа пришла страница-заглушка
+                # провайдера. Пробуем следующий.
+                problems.append(f"{urlsplit(api_url).hostname}: {type(exc).__name__}")
+                continue
+            if api_url != self._api_urls[0]:
+                # Следующие запросы начнутся с адреса, который сработал.
+                self._api_urls.remove(api_url)
+                self._api_urls.insert(0, api_url)
+            if not isinstance(payload, dict) or not payload.get("ok"):
+                error = payload.get("error") if isinstance(payload, dict) else None
+                raise TelegraphError(str(error or f"HTTP {response.status_code}"))
+            result = payload.get("result")
+            return result if isinstance(result, dict) else {}
+        raise TelegraphError(f"сервис не отвечает ({'; '.join(problems)})")
 
     async def create_account(self, short_name: str, author_name: str) -> str:
         """Заводит учётную запись и возвращает её токен."""

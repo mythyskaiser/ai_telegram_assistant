@@ -58,6 +58,9 @@ class Settings(BaseSettings):
     news_main_stories: int = 25
     # Сколько постов со всех каналов уходит в модель за один раз.
     news_max_posts: int = 240
+    # Прокси для публикации статей (http://адрес:порт), если из сети бота не отвечают ни
+    # telegra.ph, ни его зеркало graph.org. Пусто — без прокси.
+    telegraph_proxy: str = ""
 
     # --- Google (календари и Gmail). Без client_id интеграция выключена. ---
     google_client_id: str = ""

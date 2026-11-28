@@ -7,6 +7,11 @@
 
     python -m scripts.check_news @durov @telegram
     python -m scripts.check_news @durov @telegram --publish
+
+Если бот присылает сводку сообщениями, а не статьёй, значит, с этого компьютера не отвечает
+Telegraph. Проверить его адреса отдельно — бесплатно, модель не нужна:
+
+    python -m scripts.check_news --telegraph
 """
 
 from __future__ import annotations
@@ -26,7 +31,39 @@ from app.channels import ChannelError, ChannelReader, Post
 from app.errors import AssistantError
 from app.llm.agent import create_llm_client
 from app.llm.digest import DigestBuilder
-from app.telegraph import MAX_CONTENT_BYTES, Telegraph, content_size
+from app.telegraph import API_URLS, MAX_CONTENT_BYTES, Telegraph, TelegraphError, content_size
+
+
+class TelegraphSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    telegraph_proxy: str = ""
+
+
+async def check_telegraph() -> int:
+    """Пробует каждый адрес Telegraph по отдельности и говорит, какой отвечает."""
+    proxy = TelegraphSettings().telegraph_proxy
+    print("Проверяю адреса Telegraph" + (f" через прокси {proxy}" if proxy else "") + ":")
+    working = 0
+    async with httpx.AsyncClient() as http:
+        for url in API_URLS:
+            started = time.monotonic()
+            try:
+                await Telegraph(http, api_urls=[url], proxy=proxy).create_account("check", "")
+            except TelegraphError as exc:
+                print(f"✗ {url}: {exc.code} — {time.monotonic() - started:.1f} с")
+            else:
+                working += 1
+                print(f"✓ {url}: отвечает — {time.monotonic() - started:.1f} с")
+    if working:
+        print("\nСтатьи будут создаваться: бот сам выбирает адрес, который отвечает.")
+        return 0
+    print(
+        "\nНи один адрес не отвечает: скорее всего, их закрыл провайдер. Сводка будет приходить "
+        "сообщениями.\nЧтобы получать статьи, укажи в .env прокси: "
+        "TELEGRAPH_PROXY=http://адрес:порт — либо включи VPN на этом компьютере."
+    )
+    return 1
 
 
 class NewsSettings(BaseSettings):
@@ -38,6 +75,7 @@ class NewsSettings(BaseSettings):
     news_timeout: float = 180.0
     news_main_stories: int = 25
     news_max_posts: int = 240
+    telegraph_proxy: str = ""
 
 
 async def run(references: list[str], hours: float, publish: bool) -> int:
@@ -62,7 +100,11 @@ async def run(references: list[str], hours: float, publish: bool) -> int:
             titles[channel.username] = channel.title
             posts += found
             chars = sum(len(p.text) for p in found)
-            print(f"✓ @{channel.username} «{channel.title}»: {len(found)} постов, {chars} знаков")
+            photos = sum(1 for p in found if p.photo)
+            print(
+                f"✓ @{channel.username} «{channel.title}»: {len(found)} постов, {chars} знаков, "
+                f"с фото {photos}"
+            )
         if not posts:
             print("Постов за период нет — сводку собирать не из чего.")
             return 1
@@ -103,31 +145,44 @@ async def run(references: list[str], hours: float, publish: bool) -> int:
             main_count=settings.news_main_stories,
         )
         size = content_size(article.content)
+        pictures = sum(1 for item in article.content if item["tag"] == "figure")  # type: ignore[index]
         print(
             f"Статья: главное {len(article.main)}, ещё {len(article.extra)}, не поместилось "
-            f"{article.dropped}; {size} байт из {ARTICLE_BUDGET} (предел сервиса "
-            f"{MAX_CONTENT_BYTES})\n"
+            f"{article.dropped}, картинок {pictures}; {size} байт из {ARTICLE_BUDGET} (предел "
+            f"сервиса {MAX_CONTENT_BYTES})\n"
         )
         for story in digest.stories[:8]:
             sources = ", ".join(sorted({titles[p.channel] for p in story.posts}))
             print(f"• [{story.section}] {story.title}\n    {story.summary[:200]}\n    — {sources}")
 
         if publish:
-            telegraph = Telegraph(http)
-            token = await telegraph.create_account("news-check", "")
-            url = await telegraph.create_page(
-                token, title="Новости за сутки · проверка", content=article.content
-            )
+            telegraph = Telegraph(http, proxy=settings.telegraph_proxy)
+            try:
+                token = await telegraph.create_account("news-check", "")
+                url = await telegraph.create_page(
+                    token, title="Новости за сутки · проверка", content=article.content
+                )
+            except TelegraphError as exc:
+                print(f"\n✗ Статью опубликовать не удалось: {exc.code}")
+                print("  Подробности: python -m scripts.check_news --telegraph")
+                return 1
             print(f"\nСтатья опубликована: {url}")
     return 0
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Проверка сводки новостей на настоящих каналах")
-    parser.add_argument("channels", nargs="+", help="@имя или ссылка на публичный канал")
+    parser.add_argument("channels", nargs="*", help="@имя или ссылка на публичный канал")
     parser.add_argument("--hours", type=float, default=24, help="за сколько часов брать посты")
     parser.add_argument("--publish", action="store_true", help="опубликовать статью в Telegraph")
+    parser.add_argument(
+        "--telegraph", action="store_true", help="только проверить, отвечает ли Telegraph"
+    )
     args = parser.parse_args()
+    if args.telegraph:
+        sys.exit(asyncio.run(check_telegraph()))
+    if not args.channels:
+        parser.error("назови хотя бы один канал: @имя или ссылку")
     sys.exit(asyncio.run(run(args.channels, args.hours, args.publish)))
 
 

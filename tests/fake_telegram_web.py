@@ -17,6 +17,7 @@ from urllib.parse import parse_qsl
 import httpx
 
 PAGE_SIZE = 20
+CDN = "https://cdn4.telesco.pe/file"
 TELEGRAPH_LIMIT = 64 * 1024
 
 
@@ -28,6 +29,9 @@ class FakePost:
     reply_quote: str | None = None  # пост — ответ на другой: цитата идёт отдельным блоком
     grouped: bool = False  # пост с несколькими фото: блок текста вложен сам в себя
     service: bool = False
+    photo: str | None = None  # адрес фотографии поста
+    video: bool = False  # пост с видео: у него заставка, а не фото
+    link_preview: bool = False  # в посте ссылка с картинкой предпросмотра
 
 
 @dataclass
@@ -48,10 +52,34 @@ def _post_html(channel: FakeChannel, post: FakePost) -> str:
     )
     if post.grouped:
         text = f'<div class="tgme_widget_message_text js-message_text" dir="auto">{text}</div>'
+    media = ""
+    if post.photo:
+        photos = [post.photo, f"{CDN}/second-photo-of-album.jpg"] if post.grouped else [post.photo]
+        media = "".join(
+            f'<a class="tgme_widget_message_photo_wrap 5213268399977342843 1213808637_460007291" '
+            f'href="https://t.me/{ref}" style="width:800px;background-image:url(\'{url}\')">'
+            '<div class="tgme_widget_message_photo" style="padding-top:58.125%"></div></a>'
+            for url in photos
+        )
+    if post.video:
+        media += (
+            '<a class="tgme_widget_message_video_player js-message_video_player" '
+            f'href="https://t.me/{ref}"><i class="tgme_widget_message_video_thumb" '
+            f"style=\"background-image:url('{CDN}/video-thumb.jpg')\"></i></a>"
+        )
+    if post.link_preview:
+        text += (
+            '<a class="tgme_widget_message_link_preview" href="https://example.com/article">'
+            f'<i class="link_preview_right_image" style="background-image:url(\'{CDN}/link.jpg\')">'
+            '</i><div class="link_preview_title" dir="auto">Заголовок сайта</div></a>'
+        )
     reply = ""
     if post.reply_quote:
         reply = (
             f'<a class="tgme_widget_message_reply user-color-default" href="https://t.me/{ref}">'
+            '<i class="tgme_widget_message_reply_thumb" '
+            f"style=\"background-image:url('{CDN}/reply.jpg')\">"
+            "</i>"
             '<div class="tgme_widget_message_author accent_color">'
             f'<span class="tgme_widget_message_author_name" dir="auto">{channel.title}</span>'
             '</div><div class="tgme_widget_message_text js-message_reply_text" dir="auto">'
@@ -73,7 +101,7 @@ def _post_html(channel: FakeChannel, post: FakePost) -> str:
         '<div class="tgme_widget_message_author accent_color">'
         f'<a class="tgme_widget_message_owner_name" href="https://t.me/{channel.username}">'
         f'<span dir="auto">{html.escape(channel.title)}</span></a></div>'
-        f"{reply}{text}"
+        f"{reply}{media}{text}"
         '<div class="tgme_widget_message_reactions js-message_reactions">'
         '<span class="tgme_reaction"><i class="emoji"><b>👍</b></i>259</span></div>'
         '<div class="tgme_widget_message_footer compact js-message_footer">'
@@ -106,12 +134,17 @@ class FakeChannels:
         reply_quote: str | None = None,
         grouped: bool = False,
         service: bool = False,
+        photo: str | None = None,
+        video: bool = False,
+        link_preview: bool = False,
     ) -> FakePost:
         """Добавляет пост. Посты нужно добавлять от старых к новым."""
         channel = self.channels[username.lower()]
         when = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=minutes_ago)
         number = (channel.posts[-1].number if channel.posts else 100) + 1
-        post = FakePost(number, when, text, reply_quote, grouped, service)
+        post = FakePost(
+            number, when, text, reply_quote, grouped, service, photo, video, link_preview
+        )
         channel.posts.append(post)
         return post
 
@@ -150,8 +183,13 @@ class FakeTelegraph:
         self.tokens: list[str] = []
         self.pages: list[dict[str, str]] = []
         self.requests: list[tuple[str, dict[str, str]]] = []
+        self.hosts: list[str] = []  # к какому адресу пришёл каждый запрос
         # Код ошибки, которым сервис отвечает на создание страницы.
         self.fail_with: str | None = None
+        # Адреса, закрытые провайдером: соединение с ними не устанавливается.
+        self.unreachable: set[str] = set()
+        # Адреса, вместо которых провайдер отдаёт свою страницу-заглушку.
+        self.stubbed: set[str] = set()
 
     def content(self, index: int = -1) -> list[object]:
         """Содержимое опубликованной страницы в разобранном виде."""
@@ -172,6 +210,17 @@ class FakeTelegraph:
             walk(item)
         return "\n".join(parts)
 
+    def tags(self, index: int = -1) -> list[str]:
+        """Теги верхнего уровня по порядку — по ним видно, как устроена страница."""
+        return [item["tag"] for item in self.content(index) if isinstance(item, dict)]
+
+    def images(self, index: int = -1) -> list[str]:
+        return [
+            item["children"][0]["attrs"]["src"]
+            for item in self.content(index)
+            if isinstance(item, dict) and item["tag"] == "figure"
+        ]
+
     def links(self, index: int = -1) -> list[str]:
         found: list[str] = []
 
@@ -187,6 +236,12 @@ class FakeTelegraph:
         return found
 
     def handle(self, request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        self.hosts.append(host)
+        if host in self.unreachable:
+            raise httpx.ConnectTimeout("адрес закрыт провайдером", request=request)
+        if host in self.stubbed:
+            return httpx.Response(200, text="<html>Доступ к ресурсу ограничен</html>")
         method = request.url.path.strip("/")
         form = dict(parse_qsl(request.content.decode(), keep_blank_values=True))
         self.requests.append((method, form))
@@ -203,6 +258,8 @@ class FakeTelegraph:
             if len(form["content"].encode()) > TELEGRAPH_LIMIT:
                 return httpx.Response(200, json={"ok": False, "error": "CONTENT_TOO_BIG"})
             self.pages.append(form)
-            url = f"https://telegra.ph/Novosti-11-28-{len(self.pages)}"
-            return httpx.Response(200, json={"ok": True, "result": {"url": url, "path": url[19:]}})
+            # Зеркало возвращает адрес страницы на своём домене.
+            path = f"Novosti-11-28-{len(self.pages)}"
+            url = f"https://{host.removeprefix('api.')}/{path}"
+            return httpx.Response(200, json={"ok": True, "result": {"url": url, "path": path}})
         return httpx.Response(200, json={"ok": False, "error": "UNKNOWN_METHOD"})

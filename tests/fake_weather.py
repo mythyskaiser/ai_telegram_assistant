@@ -90,7 +90,7 @@ def fake_internet(
             return weather.handle(request)
         if host == "t.me" and channels is not None:
             return channels.handle(request)
-        if host == "api.telegra.ph" and telegraph is not None:
+        if host in ("api.telegra.ph", "api.graph.org") and telegraph is not None:
             return telegraph.handle(request)
         return google._handle(request)
 

@@ -92,7 +92,9 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         digest=DigestBuilder(client, model=settings.news_model, timeout=settings.news_timeout)
         if settings.news_enabled
         else None,
-        telegraph=Telegraph(http) if settings.news_enabled else None,
+        telegraph=Telegraph(http, proxy=settings.telegraph_proxy)
+        if settings.news_enabled
+        else None,
     )
 
 
