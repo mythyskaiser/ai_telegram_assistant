@@ -12,7 +12,7 @@ from pydantic import Field
 
 from app.errors import AssistantError
 from app.llm.tools.base import registry
-from app.llm.tools.registry import SavedFact, ToolArgs, ToolContext
+from app.llm.tools.registry import NoArgs, SavedFact, ToolArgs, ToolContext
 from app.services import facts
 from app.services.facts import MAX_FACT_LENGTH, MAX_FACTS, MemoryFull
 
@@ -65,3 +65,18 @@ async def forget_fact(ctx: ToolContext, args: ForgetArgs) -> dict[str, Any]:
     if fact is None:
         raise AssistantError("факт с таким id не найден")
     return {"status": "forgotten", "fact": {"id": fact.id, "text": fact.text}}
+
+
+@registry.tool(
+    "forget_conversation",
+    """Стирает историю текущего разговора — то же, что команда /reset. Используй, когда
+    пользователь просит забыть, о чём вы сейчас говорили, или начать с чистого листа. Факты
+    о пользователе, списки, будильники и заметки при этом остаются.""",
+)
+async def forget_conversation(ctx: ToolContext, args: NoArgs) -> dict[str, Any]:
+    ctx.forget_conversation = True
+    return {
+        "status": "will_be_cleared",
+        "note": "История разговора будет стёрта после этого ответа. Долговременная память "
+        "(факты, списки, заметки) не затронута.",
+    }

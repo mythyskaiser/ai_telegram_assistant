@@ -49,6 +49,8 @@ class User(Base):
     mail_alert_cursor: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
     quiet_start: Mapped[str] = mapped_column(String(5), default="23:00", server_default="23:00")
     quiet_end: Mapped[str] = mapped_column(String(5), default="07:00", server_default="07:00")
+    # Свои тихие часы для отдельных дней недели: {"5": ["02:00", "10:00"]}, 0 — понедельник.
+    quiet_overrides: Mapped[dict[str, Any] | None] = mapped_column(JSON)
 
     # Город для прогноза погоды.
     city: Mapped[str | None] = mapped_column(String(128))

@@ -29,7 +29,7 @@ from app.errors import AssistantError
 from app.google.calendar import CALENDAR_EMOJI
 from app.services import dates, facts, habits, lists, notes, reminders
 from app.services.lists import ListKind
-from app.services.users import now_for, schedule_conflicts, tz_of
+from app.services.users import now_for, quiet_hours_text, schedule_conflicts, tz_of
 from app.timeutils import day_bounds, fmt_date, fmt_time, tz_offset
 
 log = logging.getLogger(__name__)
@@ -350,9 +350,7 @@ async def settings_view(
     lead_line = (
         f"за {user.reminder_lead_minutes} мин" if user.event_reminders_enabled else "выключены"
     )
-    quiet_line = (
-        "нет" if user.quiet_start == user.quiet_end else f"{user.quiet_start}–{user.quiet_end}"
-    )
+    quiet_line = quiet_hours_text(user)
     conflicts = schedule_conflicts(user)
     conflict_line = (
         f"⚠️ В тихие часы попадает {' и '.join(conflicts)} — придёт всё равно. "

@@ -13,6 +13,8 @@ from aiogram.utils.chat_action import ChatActionSender
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot.formatting import esc
+from app.bot.handlers.confirm import confirm_by_words
+from app.bot.screens import send_screen
 from app.bot.sending import send_agent_reply
 from app.db.models import User
 from app.deps import Deps
@@ -43,6 +45,9 @@ async def process_text(
     assert message.bot is not None
     started = time.monotonic()
     async with deps.user_locks[user.id]:
+        # Короткое «да» или «нет» сразу после вопроса с кнопками — это ответ на него.
+        if await confirm_by_words(message, text, deps, session, user):
+            return
         try:
             async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
                 reply = await deps.agent.run(session, user, text)
@@ -56,6 +61,8 @@ async def process_text(
         ", ".join(reply.tools_used) or "нет",
     )
     await send_agent_reply(message, reply)
+    for screen in reply.screens:
+        await send_screen(deps, session, user, screen)
 
 
 @router.message(F.voice | F.video_note | F.audio)

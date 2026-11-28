@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 from typing import Any
 
 from pydantic import Field
@@ -11,6 +12,8 @@ from app.llm.tools.base import registry
 from app.llm.tools.registry import NoArgs, ToolArgs, ToolContext
 from app.services import habits
 from app.services.habits import HabitState, Resolution
+
+MAX_DAYS_BACK = 31
 
 
 def state_to_dict(state: HabitState) -> dict[str, Any]:
@@ -49,7 +52,8 @@ class AddHabitArgs(ToolArgs):
     )
     reminder_time: str | None = Field(
         default=None,
-        description="Время ежедневного напоминания ЧЧ:ММ, если пользователь его назвал.",
+        description="Время ежедневного напоминания ЧЧ:ММ, если пользователь его назвал. Для "
+        "уже существующей привычки меняет время, а «off» убирает напоминание.",
     )
 
 
@@ -89,23 +93,37 @@ class SelectHabitsArgs(ToolArgs):
 
 
 class MarkHabitArgs(SelectHabitsArgs):
-    done: bool = Field(default=True, description="false — снять сегодняшнюю отметку.")
+    done: bool = Field(default=True, description="false — снять отметку.")
+    date: dt.date | None = Field(
+        default=None,
+        description="День отметки, если не сегодня: «вчера забыл отметить». Не позже сегодня.",
+    )
 
 
 @registry.tool(
     "mark_habit_done",
-    "Отмечает привычки выполненными за сегодня («сделал зарядку», «выпил воду»).",
+    """Отмечает привычки выполненными: за сегодня («сделал зарядку») или за другой день
+    («вчера тоже делал»).""",
 )
 async def mark_habit_done(ctx: ToolContext, args: MarkHabitArgs) -> dict[str, Any]:
     if not args.names and not args.ids:
         raise AssistantError("укажи names или ids")
+    today = ctx.now.date()
+    day = args.date or today
+    if day > today:
+        raise AssistantError("привычку нельзя отметить за будущий день")
+    if (today - day).days > MAX_DAYS_BACK:
+        raise AssistantError(f"отметить можно не более чем за {MAX_DAYS_BACK} дней назад")
     resolution = await habits.resolve(ctx.session, ctx.user.id, ids=args.ids, names=args.names)
     for habit in resolution.found:
-        await habits.set_done(ctx.session, habit, ctx.now.date(), args.done)
-    return {
+        await habits.set_done(ctx.session, habit, day, args.done)
+    result: dict[str, Any] = {
         "marked": await _states(ctx, {h.id for h in resolution.found}),
         **_report(resolution),
     }
+    if day != today:
+        result["date"] = day.isoformat()
+    return result
 
 
 @registry.tool("remove_habit", "Удаляет привычки вместе с историей отметок.")

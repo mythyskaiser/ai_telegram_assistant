@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -12,6 +12,8 @@ from app.llm.tools.base import registry
 from app.llm.tools.registry import ToolArgs, ToolContext
 from app.services import users
 from app.timeutils import tz_offset
+
+Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 
 class UpdateSettingsArgs(ToolArgs):
@@ -46,15 +48,30 @@ class UpdateSettingsArgs(ToolArgs):
     )
     quiet_hours: str | None = Field(
         default=None,
-        description="Тихие часы, когда бот не присылает уведомления о письмах: «23:00-07:00» "
-        "или «off».",
+        description="Тихие часы, когда бот не присылает уведомления о письмах: «23:00-07:00», "
+        "«off» — без тихих часов. С quiet_hours_days значение «default» возвращает эти дни к "
+        "основному графику.",
+    )
+    quiet_hours_days: list[Weekday] | None = Field(
+        default=None,
+        description="Дни недели, для которых задаётся quiet_hours. Не указывай, чтобы изменить "
+        "основной график на все дни. День считается по утру, когда тихие часы заканчиваются: "
+        "«в выходные тихий час с 2 до 10» — это [sat, sun]; «по будням» — [mon, tue, wed, thu, "
+        "fri].",
     )
 
 
 def settings_to_dict(user: User) -> dict[str, Any]:
     tz = users.tz_of(user)
-    quiet = "off" if user.quiet_start == user.quiet_end else f"{user.quiet_start}-{user.quiet_end}"
-    return {
+
+    def span(start: str, end: str) -> str:
+        return "off" if start == end else f"{start}-{end}"
+
+    by_day = {
+        users.WEEKDAY_KEYS[int(key)]: span(start, end)
+        for key, (start, end) in sorted((user.quiet_overrides or {}).items())
+    }
+    result = {
         "city": user.city or "не задан",
         "timezone": f"{user.timezone} ({tz_offset(tz)})",
         "local_time": users.now_for(user).isoformat(timespec="minutes"),
@@ -64,8 +81,11 @@ def settings_to_dict(user: User) -> dict[str, Any]:
             user.reminder_lead_minutes if user.event_reminders_enabled else 0
         ),
         "mail_alerts": user.mail_alerts_enabled,
-        "quiet_hours": quiet,
+        "quiet_hours": span(user.quiet_start, user.quiet_end),
     }
+    if by_day:
+        result["quiet_hours_by_day"] = by_day
+    return result
 
 
 @registry.tool(
@@ -73,8 +93,9 @@ def settings_to_dict(user: User) -> dict[str, Any]:
     """Меняет настройки пользователя: город («я в Москве», «я переехал в Токио»), время
     утреннего и вечернего сообщений («присылай сводку в 8:30», «итоги дня в 22:00», «отключи
     вечерние итоги»), напоминания о событиях («напоминай о встречах за час»), уведомления о
-    важных письмах и тихие часы. Время может быть любым: «утреннее» сообщение можно получать
-    и в 13:00. Передавай только то, что меняется; несколько настроек — одним вызовом. Если в
+    важных письмах и тихие часы — общие или свои для отдельных дней недели («в выходные
+    тихий час с 2 до 10»). Время может быть любым: «утреннее» сообщение можно получать и в
+    13:00. Передавай только то, что меняется; несколько настроек — одним вызовом. Если в
     ответе есть warning, обязательно передай его суть пользователю.""",
 )
 async def update_settings(ctx: ToolContext, args: UpdateSettingsArgs) -> dict[str, Any]:
@@ -104,7 +125,9 @@ async def update_settings(ctx: ToolContext, args: UpdateSettingsArgs) -> dict[st
         if args.mail_alerts is not None:
             user.mail_alerts_enabled = args.mail_alerts
         if args.quiet_hours is not None:
-            users.set_quiet_hours(user, args.quiet_hours)
+            users.set_quiet_hours(user, args.quiet_hours, args.quiet_hours_days)
+        elif args.quiet_hours_days:
+            raise AssistantError("вместе с quiet_hours_days нужно передать quiet_hours")
     except ValueError as exc:
         raise AssistantError(str(exc)) from exc
     await ctx.session.flush()
@@ -112,7 +135,7 @@ async def update_settings(ctx: ToolContext, args: UpdateSettingsArgs) -> dict[st
     conflicts = users.schedule_conflicts(user)
     if conflicts:
         result["warning"] = (
-            f"в тихие часы {user.quiet_start}-{user.quiet_end} попадает: {', '.join(conflicts)}. "
+            f"в тихие часы ({users.quiet_hours_text(user)}) попадает: {', '.join(conflicts)}. "
             "Тихие часы останавливают только уведомления о письмах, поэтому это сообщение всё "
             "равно придёт в своё время. Скажи об этом пользователю и предложи перенести его "
             "на время после тихих часов."

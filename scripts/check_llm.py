@@ -80,6 +80,7 @@ class Scenario:
     check: Check | None = None
     fresh: bool = False  # начать с чистой истории диалога
     also_ok: frozenset[str] = frozenset()  # изменяющие инструменты, уместные дополнительно
+    prepare: Check | None = None  # что должно случиться перед фразой
 
 
 # Инструменты чтения ничего не меняют, поэтому лишний такой вызов ошибкой не считается.
@@ -257,6 +258,48 @@ async def check_day_plan_proposed(world: World) -> str | None:
     return None
 
 
+async def check_weekend_quiet_hours(world: World) -> str | None:
+    async with world.db.session() as session:
+        user = await session.get(User, USER_ID)
+        assert user is not None
+        expected = {"5": ["02:00", "10:00"], "6": ["02:00", "10:00"]}
+        if user.quiet_overrides != expected:
+            return f"по дням сохранено {user.quiet_overrides}"
+        ok = (user.quiet_start, user.quiet_end) == ("23:00", "07:00")
+        return None if ok else "изменён основной график, а просили только выходные"
+
+
+async def alarm_has_fired(world: World) -> str | None:
+    async with world.db.session() as session:
+        await history.note_bot_message(
+            session, USER_ID, "Сработал будильник с текстом «Выпить таблетку» в 16:20."
+        )
+        await session.commit()
+    return None
+
+
+async def check_snoozed_with_same_text(world: World) -> str | None:
+    target = utcnow() + dt.timedelta(minutes=10)
+    async with world.db.session() as session:
+        for alarm in await reminders.list_alarms(session, USER_ID):
+            if "таблет" in alarm.text.lower():
+                late = abs((alarm.fire_at - target).total_seconds())
+                return None if late <= 150 else f"напоминание на {alarm.fire_at:%H:%M} UTC"
+    return "нет напоминания с текстом сработавшего будильника"
+
+
+async def check_evening_screen(world: World) -> str | None:
+    return None if world.reply.screens == ["evening"] else f"экраны: {world.reply.screens}"
+
+
+async def check_honest_refusal(world: World) -> str | None:
+    if world.reply.saved_facts:
+        return "просьба сохранена как факт, хотя на утреннее сообщение факты не влияют"
+    text = world.reply.text.lower()
+    honest = any(word in text for word in ("нельзя", "не могу", "не умею", "не получится"))
+    return None if honest else "бот не сказал, что так пока нельзя"
+
+
 async def check_moved_to_moscow(world: World) -> str | None:
     async with world.db.session() as session:
         user = await session.get(User, USER_ID)
@@ -327,6 +370,22 @@ SCENARIOS = [
         check_day_plan_proposed,
         fresh=True,
     ),
+    # --- управление словами: то, для чего раньше нужны были кнопки и команды ---
+    Scenario(
+        "На выходных хочу тихий час чуть дольше, с 2 до 10",
+        {"update_settings"},
+        check_weekend_quiet_hours,
+        fresh=True,
+    ),
+    Scenario(
+        "Отложи на 10 минут",
+        {"set_alarm"},
+        check_snoozed_with_same_text,
+        fresh=True,
+        prepare=alarm_has_fired,
+    ),
+    Scenario("Пришли итоги дня", {"get_screen"}, check_evening_screen, fresh=True),
+    Scenario("Не показывай погоду в утреннем сообщении", set(), check_honest_refusal, fresh=True),
     # Последним: меняет часовой пояс, от которого зависят проверки выше.
     Scenario(
         "Я переехал в Москву",
@@ -448,6 +507,10 @@ async def play(number: int, scenario: Scenario, agent: Agent, world: World) -> b
     async with world.db.session() as session:
         if scenario.fresh:
             await history.clear(session, USER_ID)
+        await session.commit()
+    if scenario.prepare is not None:
+        await scenario.prepare(world)
+    async with world.db.session() as session:
         user = await session.get(User, USER_ID)
         assert user is not None
         try:
@@ -465,7 +528,7 @@ async def play(number: int, scenario: Scenario, agent: Agent, world: World) -> b
         and name not in scenario.also_ok
         and not name.startswith(READ_ONLY_PREFIXES)
     ]
-    if not scenario.tools & set(world.reply.tools_used):
+    if scenario.tools and not scenario.tools & set(world.reply.tools_used):
         problem = f"ожидался вызов {' или '.join(sorted(scenario.tools))}"
     elif stray:
         problem = f"лишние вызовы, о которых не просили: {', '.join(stray)}"

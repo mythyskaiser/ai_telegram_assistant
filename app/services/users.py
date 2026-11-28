@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Sequence
 from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import User
-from app.timeutils import get_tz, parse_hhmm, utcnow
+from app.timeutils import WEEKDAYS_SHORT, get_tz, parse_hhmm, utcnow
 
 
 async def get_or_create(
@@ -81,31 +82,94 @@ def set_evening(user: User, value: str) -> None:
     _set_daily_time(user, value, "evening")
 
 
-def set_quiet_hours(user: User, value: str) -> None:
-    """Тихие часы в виде «23:00-07:00»; «off» их отключает."""
-    if value.strip().lower() in {"off", "выкл", "нет"}:
-        user.quiet_start = user.quiet_end = "00:00"
-        return
+WEEKDAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_OFF = {"off", "выкл", "нет"}
+_DEFAULT = {"default", "по умолчанию", "как обычно"}
+
+
+def _parse_interval(value: str) -> tuple[str, str]:
+    """«23:00-07:00» → («23:00», «07:00»); «off» → пустой интервал."""
+    if value.strip().lower() in _OFF:
+        return "00:00", "00:00"
     parts = value.replace("–", "-").replace("—", "-").split("-")
     if len(parts) != 2:
         raise ValueError("тихие часы задаются как «ЧЧ:ММ-ЧЧ:ММ», например 23:00-07:00")
-    user.quiet_start = parse_hhmm(parts[0]).strftime("%H:%M")
-    user.quiet_end = parse_hhmm(parts[1]).strftime("%H:%M")
+    return parse_hhmm(parts[0]).strftime("%H:%M"), parse_hhmm(parts[1]).strftime("%H:%M")
 
 
-def _within(time_text: str, start: str, end: str) -> bool:
-    """Попадает ли время «ЧЧ:ММ» в интервал. Интервал может переходить через полночь."""
-    if start == end:
-        return False
-    if start < end:
-        return start <= time_text < end
-    return time_text >= start or time_text < end
+def set_quiet_hours(user: User, value: str, days: Sequence[str] | None = None) -> None:
+    """Задаёт тихие часы: «23:00-07:00» или «off».
+
+    Без `days` меняется основной график на все дни. С `days` («sat», «sun» …) — только для
+    этих дней, а «default» возвращает их к основному графику.
+    """
+    reset = value.strip().lower() in _DEFAULT
+    if not days:
+        if reset:
+            raise ValueError("укажи, для каких дней вернуть основной график тихих часов")
+        user.quiet_start, user.quiet_end = _parse_interval(value)
+        return
+    unknown = [day for day in days if day not in WEEKDAY_KEYS]
+    if unknown:
+        raise ValueError(f"неизвестные дни недели: {', '.join(unknown)}")
+    overrides = dict(user.quiet_overrides or {})
+    for day in days:
+        key = str(WEEKDAY_KEYS.index(day))
+        if reset:
+            overrides.pop(key, None)
+        else:
+            overrides[key] = list(_parse_interval(value))
+    # Новый словарь вместо правки на месте: так ORM видит, что значение изменилось.
+    user.quiet_overrides = overrides or None
+
+
+def quiet_interval(user: User, weekday: int) -> tuple[str, str]:
+    """Тихие часы дня недели (0 — понедельник).
+
+    День — тот, в который тихие часы заканчиваются: интервал «23:00–07:00» для субботы
+    начинается вечером в пятницу. Так «в выходные сплю до 10» означает утро субботы и
+    воскресенья.
+    """
+    override = (user.quiet_overrides or {}).get(str(weekday))
+    if override:
+        return override[0], override[1]
+    return user.quiet_start, user.quiet_end
+
+
+def _quiet_at(user: User, weekday: int, time_text: str) -> bool:
+    """Идут ли тихие часы в этот день недели в момент «ЧЧ:ММ»."""
+    start, end = quiet_interval(user, weekday)
+    if start < end and start <= time_text < end:
+        return True
+    if start > end and time_text < end:  # утренний хвост интервала, начавшегося накануне
+        return True
+    next_start, next_end = quiet_interval(user, (weekday + 1) % 7)
+    return next_start > next_end and time_text >= next_start  # вечернее начало завтрашнего
 
 
 def in_quiet_hours(user: User, now: dt.datetime | None = None) -> bool:
     """Идут ли сейчас тихие часы пользователя."""
-    current = (now or now_for(user)).strftime("%H:%M")
-    return _within(current, user.quiet_start, user.quiet_end)
+    moment = now or now_for(user)
+    return _quiet_at(user, moment.weekday(), moment.strftime("%H:%M"))
+
+
+def _days_label(days: Sequence[int]) -> str:
+    return ", ".join(WEEKDAYS_SHORT[day] for day in days)
+
+
+def quiet_hours_text(user: User) -> str:
+    """«23:00–07:00; сб, вс — 02:00–10:00» — для экрана настроек и предупреждений."""
+
+    def span(start: str, end: str) -> str:
+        return "нет" if start == end else f"{start}–{end}"
+
+    text = span(user.quiet_start, user.quiet_end)
+    groups: dict[str, list[int]] = {}
+    for key, (start, end) in sorted((user.quiet_overrides or {}).items()):
+        groups.setdefault(span(start, end), []).append(int(key))
+    for label, days in groups.items():
+        text += f"; {_days_label(days)} — {label}"
+    return text
 
 
 def schedule_conflicts(user: User) -> list[str]:
@@ -114,12 +178,19 @@ def schedule_conflicts(user: User) -> list[str]:
     Тихие часы останавливают только уведомления о письмах: сообщения по расписанию приходят в
     своё время. Поэтому о совпадении нужно сказать пользователю, а не молча будить его.
     """
-    conflicts = []
-    if user.digest_enabled and _within(user.digest_time, user.quiet_start, user.quiet_end):
-        conflicts.append(f"утреннее сообщение в {user.digest_time}")
-    if user.evening_enabled and _within(user.evening_time, user.quiet_start, user.quiet_end):
-        conflicts.append(f"вечерние итоги в {user.evening_time}")
-    return conflicts
+
+    def check(name: str, time_text: str) -> str | None:
+        days = [day for day in range(7) if _quiet_at(user, day, time_text)]
+        if not days:
+            return None
+        suffix = "" if len(days) == 7 else f" ({_days_label(days)})"
+        return f"{name} в {time_text}{suffix}"
+
+    found = [
+        check("утреннее сообщение", user.digest_time) if user.digest_enabled else None,
+        check("вечерние итоги", user.evening_time) if user.evening_enabled else None,
+    ]
+    return [item for item in found if item]
 
 
 def set_place(user: User, *, city: str, latitude: float, longitude: float) -> None:

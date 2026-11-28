@@ -12,8 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot import formatting as fmt
 from app.bot import views
-from app.bot.handlers.life import send_evening_messages
 from app.bot.keyboards import fired_alarm_keyboard, habit_reminder_keyboard
+from app.bot.screens import send_evening_messages
 from app.bot.sending import send_html
 from app.db.models import GoogleAccount, Habit, OAuthState, Reminder, User
 from app.deps import Deps
@@ -108,10 +108,14 @@ async def _deliver(
         if text is None:
             return False
         await send_html(deps.bot, user.id, text)
+        await history.note_bot_message(session, user.id, f"Напоминание о событии. {text}")
         return True
     when = fmt_time(reminder.fire_at.astimezone(tz_of(user)))
     text = f"⏰ <b>{fmt.esc(reminder.text)}</b>\n<i>{when}</i>"
     await send_html(deps.bot, user.id, text, fired_alarm_keyboard(reminder.id))
+    await history.note_bot_message(
+        session, user.id, f"Сработал будильник с текстом «{reminder.text}» в {when}."
+    )
     return True
 
 
@@ -211,6 +215,7 @@ async def send_morning(deps: Deps) -> int:
                     text = await views.morning_reminders(session, user)
                 if text:
                     await send_html(deps.bot, user.id, text)
+                    await history.note_bot_message(session, user.id, text)
                     sent += 1
             except TelegramForbiddenError:
                 user.digest_enabled = False
@@ -270,6 +275,10 @@ async def remind_habits(deps: Deps) -> int:
                     f"🔥 <b>{fmt.esc(habit.title)}</b>\nПора!{streak}",
                     habit_reminder_keyboard(habit.id),
                 )
+                await history.note_bot_message(
+                    session, user.id, f"Напоминание о привычке «{habit.title}»."
+                )
+                await session.commit()
                 sent += 1
             except TelegramForbiddenError:
                 habit.reminder_time = None
@@ -339,7 +348,9 @@ async def _alert_user_about_mail(deps: Deps, session: AsyncSession, user: User) 
         blocks.append(block)
     if len(fresh) > MAIL_ALERT_LIMIT:
         blocks.append(f"…и ещё {len(fresh) - MAIL_ALERT_LIMIT} — /mail")
-    await send_html(deps.bot, user.id, "\n\n".join(blocks))
+    text = "\n\n".join(blocks)
+    await send_html(deps.bot, user.id, text)
+    await history.note_bot_message(session, user.id, text)
     return 1
 
 

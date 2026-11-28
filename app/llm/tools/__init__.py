@@ -14,6 +14,7 @@ from . import (  # noqa: F401  isort: skip
     calendar,
     mail,
     weather,
+    screens,
     lists,
     notes,
     dates,

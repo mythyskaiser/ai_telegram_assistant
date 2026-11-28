@@ -188,6 +188,41 @@ def test_scheduled_messages_inside_quiet_hours_are_flagged() -> None:
     assert users.schedule_conflicts(user) == []
 
 
+def test_quiet_hours_can_differ_by_weekday() -> None:
+    """«На выходных тихий час с 2 до 10», в остальные дни — основной график 23:00–07:00."""
+    user = User(id=1, timezone="Asia/Tokyo", quiet_start="23:00", quiet_end="07:00")
+    users.set_quiet_hours(user, "02:00-10:00", ["sat", "sun"])
+    assert (user.quiet_start, user.quiet_end) == ("23:00", "07:00")  # основной график не тронут
+    assert users.quiet_hours_text(user) == "23:00–07:00; сб, вс — 02:00–10:00"
+
+    def quiet(day: int, hour: int, minute: int = 0) -> bool:
+        # 23 ноября 2026 года — понедельник.
+        moment = dt.datetime(2026, 11, 23 + day, hour, minute, tzinfo=TOKYO)
+        assert moment.weekday() == day
+        return users.in_quiet_hours(user, moment)
+
+    mon, thu, fri, sat, sun = 0, 3, 4, 5, 6
+    # Будни: с 23:00 накануне до 07:00.
+    assert quiet(thu, 23, 30) and quiet(fri, 6, 59) and not quiet(fri, 7) and not quiet(fri, 12)
+    # В ночь на субботу тихие часы начинаются только в 02:00 и длятся до 10:00.
+    assert not quiet(fri, 23, 30) and not quiet(sat, 1, 59)
+    assert quiet(sat, 2) and quiet(sat, 9, 59) and not quiet(sat, 10)
+    assert not quiet(sat, 23, 30) and quiet(sun, 5) and not quiet(sun, 10)
+    # В ночь на понедельник снова основной график.
+    assert quiet(sun, 23, 30) and quiet(mon, 6) and not quiet(mon, 7)
+
+    users.set_quiet_hours(user, "off", ["sun"])  # в воскресенье тихих часов нет
+    assert not quiet(sun, 5) and quiet(sat, 5)
+    assert users.quiet_hours_text(user) == "23:00–07:00; сб — 02:00–10:00; вс — нет"
+    users.set_quiet_hours(user, "default", ["sat", "sun"])  # вернуть к основному
+    assert user.quiet_overrides is None and quiet(fri, 23, 30) and quiet(sat, 6)
+
+    with pytest.raises(ValueError):
+        users.set_quiet_hours(user, "02:00-10:00", ["выходные"])
+    with pytest.raises(ValueError):
+        users.set_quiet_hours(user, "default")
+
+
 async def test_weather_service_parses_forecast(weather: FakeWeather) -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(weather.handle)) as http:
         service = WeatherService(http)
@@ -321,12 +356,38 @@ async def test_any_time_for_morning_message_and_quiet_hours_warning(
     llm.call(("update_settings", {"digest_time": "07:30"})).say("Предупреждаю")
     await ask(deps, "верни утреннее сообщение на 7:30")
     warning = llm.tool_results()[-1]["warning"]
-    assert "утреннее сообщение в 07:30" in warning and "03:00-10:00" in warning
+    assert "утреннее сообщение в 07:30" in warning and "03:00–10:00" in warning
 
     await tg.text("/settings")
     shown = telegram.last_text
     assert "Тихие часы: 03:00–10:00" in shown
     assert "⚠️ В тихие часы попадает утреннее сообщение в 07:30" in shown
+
+
+async def test_quiet_hours_for_weekends_via_assistant(
+    deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, user: User, llm: FakeLLM
+) -> None:
+    llm.call(
+        ("update_settings", {"quiet_hours": "02:00-10:00", "quiet_hours_days": ["sat", "sun"]})
+    ).say("Готово")
+    await ask(deps, "на выходных хочу тихий час чуть дольше, с 2 до 10")
+    settings = llm.tool_results()[-1]["settings"]
+    assert settings["quiet_hours"] == "23:00-07:00"
+    assert settings["quiet_hours_by_day"] == {"sat": "02:00-10:00", "sun": "02:00-10:00"}
+
+    await tg.text("/settings")
+    assert "Тихие часы: 23:00–07:00; сб, вс — 02:00–10:00" in telegram.last_text
+    # Утреннее сообщение в 07:30 в выходные попадает в тихие часы — предупреждение с днями.
+    assert "утреннее сообщение в 07:30 (сб, вс)" in telegram.last_text
+
+    llm.call(
+        ("update_settings", {"quiet_hours": "default", "quiet_hours_days": ["sat"]}),
+        ("update_settings", {"quiet_hours_days": ["sun"]}),
+    ).say("Вернул")
+    await ask(deps, "в субботу верни как обычно")
+    restored, incomplete = llm.tool_results()[-2:]
+    assert restored["settings"]["quiet_hours_by_day"] == {"sun": "02:00-10:00"}
+    assert "quiet_hours" in incomplete["error"]
 
 
 async def test_recurring_events(
@@ -809,7 +870,7 @@ def test_tool_count_and_schema_size() -> None:
     from app.llm.tools import registry
 
     schemas = registry.schemas()
-    assert len(schemas) == 32
+    assert len(schemas) == 34
     # Список открывает инструмент чтения: с изменяющим в начале модель делала лишние вызовы.
     assert schemas[0]["function"]["name"] == "get_calendar_events"
-    assert len(json.dumps(schemas, ensure_ascii=False)) < 26_000
+    assert len(json.dumps(schemas, ensure_ascii=False)) < 28_000

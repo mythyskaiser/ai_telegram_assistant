@@ -34,6 +34,8 @@ class AgentReply:
     confirmations: list[Confirmation] = field(default_factory=list)
     # Факты, которые ассистент запомнил в этом ходе: бот покажет их с кнопкой «Забыть».
     saved_facts: list[SavedFact] = field(default_factory=list)
+    # Готовые экраны бота, которые нужно прислать вслед за ответом.
+    screens: list[str] = field(default_factory=list)
     tools_used: list[str] = field(default_factory=list)
 
 
@@ -135,12 +137,17 @@ class Agent:
 
         answer = (answer or "").strip() or EMPTY_REPLY
         turn.append({"role": "assistant", "content": answer})
-        await history.append(session, user.id, turn)
+        if ctx.forget_conversation:
+            # Пользователь попросил забыть разговор: стираем историю вместе с этой репликой.
+            await history.clear(session, user.id)
+        else:
+            await history.append(session, user.id, turn)
         await session.commit()
         return AgentReply(
             text=answer,
             confirmations=ctx.confirmations,
             saved_facts=ctx.saved_facts,
+            screens=ctx.screens,
             tools_used=tools_used,
         )
 

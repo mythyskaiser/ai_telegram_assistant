@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import html
+import re
 from typing import Any
 
 from sqlalchemy import delete, select
@@ -17,6 +19,11 @@ from app.timeutils import utcnow
 
 # Длинные результаты инструментов в сохранённой истории укорачиваются.
 MAX_STORED_TOOL_RESULT = 4000
+# Сообщения, которые бот прислал сам, хранятся в истории в сокращённом виде.
+MAX_NOTE_LENGTH = 1200
+BOT_NOTE_PREFIX = "(Бот сам прислал пользователю сообщение:"
+
+_TAG_RE = re.compile(r"</?[a-z]+>")
 
 
 async def append(session: AsyncSession, user_id: int, messages: list[dict[str, Any]]) -> None:
@@ -39,8 +46,9 @@ async def load(
 ) -> list[dict[str, Any]]:
     """Последние сообщения диалога в хронологическом порядке.
 
-    История всегда начинается с реплики пользователя: иначе в начале мог бы оказаться
-    результат инструмента без вызова, а такие последовательности API отклоняет.
+    История начинается с реплики пользователя или с простой реплики ассистента: иначе в
+    начале мог бы оказаться результат инструмента без вызова, а такие последовательности
+    API отклоняет.
     """
     stmt = (
         select(ChatMessage.payload)
@@ -50,9 +58,29 @@ async def load(
     )
     messages = list(reversed((await session.scalars(stmt)).all()))
     for index, message in enumerate(messages):
-        if message.get("role") == "user":
+        role = message.get("role")
+        if role == "user" or (role == "assistant" and not message.get("tool_calls")):
             return messages[index:]
     return []
+
+
+def to_plain(text: str) -> str:
+    """Убирает HTML-разметку Telegram: в историю для модели идёт простой текст."""
+    return html.unescape(_TAG_RE.sub("", text)).strip()
+
+
+async def note_bot_message(session: AsyncSession, user_id: int, text: str) -> None:
+    """Запоминает, что бот сам прислал пользователю: будильник, напоминание, сводку.
+
+    Без этого модель не знает, на что человек отвечает «отложи на 10 минут» или
+    «что за письмо?».
+    """
+    plain = to_plain(text)
+    if len(plain) > MAX_NOTE_LENGTH:
+        plain = plain[:MAX_NOTE_LENGTH] + "…"
+    await append(
+        session, user_id, [{"role": "assistant", "content": f"{BOT_NOTE_PREFIX}\n{plain})"}]
+    )
 
 
 async def clear(session: AsyncSession, user_id: int) -> None:

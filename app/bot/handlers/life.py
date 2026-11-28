@@ -11,7 +11,8 @@ from app.bot import views
 from app.bot.formatting import esc, habit_label
 from app.bot.handlers.chat import process_text
 from app.bot.keyboards import BTN_HABITS, DateCb, EveningCb, FactCb, HabitCb
-from app.bot.sending import drop_keyboard, edit_or_ignore, send_html
+from app.bot.screens import send_evening_messages
+from app.bot.sending import drop_keyboard, edit_or_ignore
 from app.db.models import User
 from app.deps import Deps
 from app.services import dates, facts, habits
@@ -115,14 +116,6 @@ async def cmd_evening(message: Message, deps: Deps, session: AsyncSession, user:
     await send_evening_messages(deps, session, user)
     if not user.evening_enabled:
         await message.answer("<i>Присылать итоги каждый вечер — /settings</i>")
-
-
-async def send_evening_messages(deps: Deps, session: AsyncSession, user: User) -> None:
-    """Два сообщения подряд: итоги дня и планы на завтра. Вызывается командой и планировщиком."""
-    summary, summary_keyboard = await views.evening_summary(session, user)
-    await send_html(deps.bot, user.id, summary, summary_keyboard)
-    plan, plan_keyboard = await views.tomorrow_plan(deps, session, user)
-    await send_html(deps.bot, user.id, plan, plan_keyboard)
 
 
 @router.callback_query(EveningCb.filter(F.action == "habits"))

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 from collections.abc import Awaitable, Callable
 
 from aiogram import Router
-from aiogram.types import CallbackQuery
+from aiogram.types import CallbackQuery, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot.formatting import esc
@@ -19,6 +20,16 @@ from app.services import actions, history
 
 router = Router(name="confirm")
 
+MAX_REPLY_WORDS = 4
+_WORD_RE = re.compile(r"[a-zа-я]+")
+_YES_FIRST = {"да", "ага", "угу", "ок", "окей", "хорошо", "давай", "конечно", "подтверждаю"}
+_YES_WORDS = _YES_FIRST | {
+    "пожалуйста", "отменяй", "отмени", "удаляй", "удали", "применяй", "примени", "применить",
+    "ставь", "поставь", "согласен", "согласна", "верно",
+}  # fmt: skip
+_NO_FIRST = {"нет", "не", "неа", "отмена", "стоп", "оставь"}
+_NO_WORDS = _NO_FIRST | {"надо", "нужно", "стоит", "спасибо", "пока", "как", "есть", "ничего"}
+
 
 @router.callback_query(ConfirmCb.filter())
 async def on_confirm(
@@ -29,13 +40,14 @@ async def on_confirm(
     user: User,
 ) -> None:
     action = await actions.pop(session, callback_data.action_id, user.id)
-    handler = _HANDLERS.get(action.kind) if action is not None else None
-    if action is None or handler is None:
+    if action is None or action.kind not in _HANDLERS:
         await drop_keyboard(query)
         await query.answer("Запрос устарел. Попроси меня ещё раз.", show_alert=True)
         return
     try:
-        message, outcome = await handler(action, callback_data.ok, deps, session, user)
+        message, outcome = await _HANDLERS[action.kind](
+            action, callback_data.ok, deps, session, user
+        )
     except AssistantError as exc:
         await edit_or_ignore(query, f"⚠️ Не получилось: {esc(exc)}")
         await query.answer()
@@ -44,6 +56,53 @@ async def on_confirm(
     # Итог попадает в историю, чтобы модель в следующих репликах знала, чем всё закончилось.
     await history.append(session, user.id, [{"role": "assistant", "content": f"({outcome})"}])
     await query.answer()
+
+
+def parse_yes_no(text: str) -> bool | None:
+    """Распознаёт короткий однозначный ответ: True — «да», False — «нет», None — что-то иное.
+
+    Длинные и смешанные фразы («да, и ещё добавь молоко») сюда не попадают: их разбирает
+    модель, а подтверждение остаётся за кнопкой.
+    """
+    words = _WORD_RE.findall(text.lower().replace("ё", "е"))
+    if not words or len(words) > MAX_REPLY_WORDS:
+        return None
+    if words[0] in _YES_FIRST and all(word in _YES_WORDS for word in words):
+        return True
+    if words[0] in _NO_FIRST and all(word in _NO_WORDS for word in words):
+        return False
+    return None
+
+
+async def confirm_by_words(
+    message: Message, text: str, deps: Deps, session: AsyncSession, user: User
+) -> bool:
+    """Подтверждает или отклоняет действие, если пользователь ответил «да» или «нет».
+
+    Нужно для голоса: кнопку словами не нажать. Возвращает True, если ответ обработан здесь
+    и передавать его модели не нужно.
+    """
+    decision = parse_yes_no(text)
+    if decision is None:
+        return False
+    waiting = await actions.awaiting_reply(session, user.id)
+    if waiting is None:
+        return False
+    action = await actions.pop(session, waiting.id, user.id)
+    if action is None:
+        return False
+    try:
+        answer, outcome = await _HANDLERS[action.kind](action, decision, deps, session, user)
+    except AssistantError as exc:
+        await message.answer(f"⚠️ Не получилось: {esc(exc)}")
+        return True
+    await message.answer(answer)
+    await history.append(
+        session,
+        user.id,
+        [{"role": "user", "content": text}, {"role": "assistant", "content": f"({outcome})"}],
+    )
+    return True
 
 
 async def _delete_event(

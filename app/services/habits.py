@@ -49,17 +49,29 @@ async def list_habits(session: AsyncSession, user_id: int) -> list[Habit]:
     return list((await session.scalars(stmt)).all())
 
 
+REMINDER_OFF = {"off", "выкл", "нет"}
+
+
 async def add(
     session: AsyncSession, user_id: int, title: str, reminder_time: str | None = None
 ) -> tuple[Habit, bool]:
-    """Заводит привычку. Если такая уже есть, обновляет время напоминания и возвращает её."""
+    """Заводит привычку. Если такая уже есть, меняет ей время напоминания и возвращает её.
+
+    `reminder_time` — «ЧЧ:ММ» или «off», чтобы убрать напоминание у существующей привычки.
+    """
     title = clean_title(title)[:200]
-    time_text = parse_hhmm(reminder_time).strftime("%H:%M") if reminder_time else None
+    turn_off = bool(reminder_time) and reminder_time.strip().lower() in REMINDER_OFF
+    time_text = (
+        parse_hhmm(reminder_time).strftime("%H:%M") if reminder_time and not turn_off else None
+    )
     existing = await list_habits(session, user_id)
     for habit in existing:
         if normalize(habit.title) == normalize(title):
-            if time_text:
+            if turn_off:
+                habit.reminder_time = None
+            elif time_text:
                 habit.reminder_time = time_text
+                habit.last_reminded = None  # новое время может наступить ещё сегодня
             return habit, False
     if len(existing) >= MAX_HABITS:
         raise ValueError(f"привычек не может быть больше {MAX_HABITS}")

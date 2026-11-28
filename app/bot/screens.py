@@ -1,0 +1,84 @@
+"""Отправка готовых экранов бота по имени.
+
+Экран можно открыть командой, кнопкой меню или попросить словами: «пришли итоги дня»,
+«открой настройки». В последнем случае модель называет экран, а бот присылает его сам —
+с теми же кнопками, что и по команде.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from typing import Literal, get_args
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.bot import views
+from app.bot.sending import send_html
+from app.db.models import User
+from app.deps import Deps
+from app.services import history
+from app.services.users import now_for
+
+ScreenName = Literal[
+    "today",
+    "tomorrow",
+    "week",
+    "mail",
+    "morning",
+    "evening",
+    "shopping",
+    "todo",
+    "habits",
+    "dates",
+    "alarms",
+    "notes",
+    "memory",
+    "settings",
+]
+SCREEN_NAMES: tuple[str, ...] = get_args(ScreenName)
+
+
+async def send_evening_messages(deps: Deps, session: AsyncSession, user: User) -> None:
+    """Два сообщения подряд: итоги дня и планы на завтра."""
+    summary, summary_keyboard = await views.evening_summary(session, user)
+    await send_html(deps.bot, user.id, summary, summary_keyboard)
+    plan, plan_keyboard = await views.tomorrow_plan(deps, session, user)
+    await send_html(deps.bot, user.id, plan, plan_keyboard)
+    await history.note_bot_message(session, user.id, f"{summary}\n\n{plan}")
+
+
+async def send_screen(deps: Deps, session: AsyncSession, user: User, name: str) -> None:
+    """Присылает пользователю экран с этим именем. Неизвестное имя молча пропускается."""
+    today = now_for(user).date()
+    keyboard = None
+    if name == "today":
+        text = await views.day_overview(deps, session, user, today, heading="📅 Сегодня")
+    elif name == "tomorrow":
+        tomorrow = today + dt.timedelta(days=1)
+        text = await views.day_overview(deps, session, user, tomorrow, heading="📅 Завтра")
+    elif name == "week":
+        text = await views.week_overview(deps, session, user)
+    elif name == "mail":
+        text = await views.mail_overview(deps, session, user)
+    elif name == "morning":
+        text = await views.morning(deps, session, user)
+    elif name == "evening":
+        await send_evening_messages(deps, session, user)
+        return
+    elif name in ("shopping", "todo"):
+        text, keyboard = await views.list_view(session, user, name)  # type: ignore[arg-type]
+    elif name == "habits":
+        text, keyboard = await views.habits_view(session, user)
+    elif name == "dates":
+        text, keyboard = await views.dates_view(session, user)
+    elif name == "alarms":
+        text, keyboard = await views.alarms_view(session, user)
+    elif name == "notes":
+        text = await views.notes_view(session, user)
+    elif name == "memory":
+        text, keyboard = await views.facts_view(session, user)
+    elif name == "settings":
+        text, keyboard = await views.settings_view(deps, session, user)
+    else:
+        return
+    await send_html(deps.bot, user.id, text, keyboard)

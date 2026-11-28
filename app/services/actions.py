@@ -10,10 +10,10 @@ import datetime as dt
 import secrets
 from typing import Any
 
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import PendingAction
+from app.db.models import ChatMessage, PendingAction
 from app.timeutils import utcnow
 
 ACTION_TTL = dt.timedelta(minutes=30)
@@ -52,6 +52,41 @@ async def pop(
         await session.delete(action)
         await session.flush()
     return action
+
+
+# Действия, которые подтверждаются кнопками «да / нет».
+CONFIRMABLE = ("delete_event", "day_plan")
+
+
+async def awaiting_reply(session: AsyncSession, user_id: int) -> PendingAction | None:
+    """Подтверждение, на которое сейчас можно ответить словом «да» или «нет».
+
+    Условие строгое: вопрос задан в последней реплике бота и он один. Иначе «да» могло бы
+    относиться к чему-то другому, а подтверждается необратимое — например, отмена события.
+    """
+    stmt = (
+        select(PendingAction)
+        .where(
+            PendingAction.user_id == user_id,
+            PendingAction.kind.in_(CONFIRMABLE),
+            PendingAction.created_at >= utcnow() - ACTION_TTL,
+        )
+        .order_by(PendingAction.created_at.desc())
+    )
+    pending = list((await session.scalars(stmt)).all())
+    if not pending:
+        return None
+    current = []
+    for action in pending:
+        # Реплики пользователя, сохранённые после создания вопроса: ровно одна означает, что
+        # с тех пор был только тот обмен репликами, в котором вопрос и появился.
+        later = select(ChatMessage.payload).where(
+            ChatMessage.user_id == user_id, ChatMessage.created_at > action.created_at
+        )
+        user_turns = sum(1 for m in (await session.scalars(later)).all() if m.get("role") == "user")
+        if user_turns == 1:
+            current.append(action)
+    return current[0] if len(current) == 1 else None
 
 
 async def purge_old(session: AsyncSession) -> int:

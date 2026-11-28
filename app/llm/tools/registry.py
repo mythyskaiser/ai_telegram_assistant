@@ -75,6 +75,9 @@ class ToolContext:
     weather: WeatherService
     confirmations: list[Confirmation] = field(default_factory=list)
     saved_facts: list[SavedFact] = field(default_factory=list)
+    # Экраны, которые бот пришлёт после ответа, и просьба забыть текущий разговор.
+    screens: list[str] = field(default_factory=list)
+    forget_conversation: bool = False
 
     @property
     def tz(self) -> ZoneInfo:
