@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime as dt
 
-from aiogram import Bot
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, Update
 
 from app import features
@@ -14,7 +13,6 @@ from app.bot.keyboards import (
     MENU_FEATURES,
     feature_on_keyboard,
     features_keyboard,
-    main_menu,
 )
 from app.db.models import User
 from app.features import Feature
@@ -117,24 +115,6 @@ async def refuse(update: Update, feature: Feature, user: User) -> None:
         await update.callback_query.answer(
             f"Функция «{feature.title}» заморожена. Включить — /features", show_alert=True
         )
-
-
-MENU_UPDATED = "⌨️ Обновил кнопки меню."
-
-
-def menu_keys(user: User) -> frozenset[str]:
-    """Работающие функции, у которых есть кнопка в нижнем меню."""
-    return frozenset(features.active_keys(user, utcnow()) & set(MENU_FEATURES.values()))
-
-
-async def refresh_menu(bot: Bot, user: User, before: frozenset[str]) -> None:
-    """Присылает нижнее меню заново, если с момента `before` его кнопки изменились.
-
-    Telegram меняет нижнее меню только вместе с новым сообщением бота.
-    """
-    if menu_keys(user) != before:
-        active = features.active_keys(user, utcnow())
-        await bot.send_message(user.id, MENU_UPDATED, reply_markup=main_menu(active))
 
 
 def needed_keys(key: str) -> list[str]:

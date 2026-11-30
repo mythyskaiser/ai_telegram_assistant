@@ -13,8 +13,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import features
 from app.bot import formatting as fmt
-from app.bot import views
-from app.bot.keyboards import fired_alarm_keyboard, habit_reminder_keyboard
+from app.bot import views, weekly
+from app.bot.keyboards import (
+    fired_alarm_keyboard,
+    habit_reminder_keyboard,
+    weekly_offer_keyboard,
+)
 from app.bot.news import run_digest
 from app.bot.screens import send_evening_messages
 from app.bot.sending import send_html
@@ -69,6 +73,7 @@ def build_scheduler(deps: Deps) -> AsyncIOScheduler:
         send_web_subscriptions, "cron", second=55, args=[deps], id="web_subscriptions"
     )
     scheduler.add_job(send_news_digests, "cron", second=35, args=[deps], id="news_digests")
+    scheduler.add_job(send_weekly_summaries, "cron", second=40, args=[deps], id="weekly_summaries")
     scheduler.add_job(cleanup, "cron", minute=47, args=[deps], id="cleanup")
     return scheduler
 
@@ -525,6 +530,50 @@ async def send_news_digests(deps: Deps) -> int:
             deps.spawn(run_digest(deps, user.id, "schedule"))
             started += 1
     return started
+
+
+# --- итоги недели ---
+
+
+async def send_weekly_summaries(deps: Deps) -> int:
+    """Воскресным вечером присылает итоги недели тем, кто их включил.
+
+    Остальным один раз предлагает их включить — и только когда есть что показать. Если бот
+    в это время был выключен, итоги приходят в течение суток. Возвращает число сообщений.
+    """
+    sent = 0
+    async with deps.db.session() as session:
+        for user in (await session.scalars(select(User))).all():
+            now = now_for(user)
+            if not weekly.is_due(user, now):
+                continue
+            sunday = weekly.anchor(now).date()
+            if not user.weekly_enabled and user.weekly_offered:
+                user.weekly_last_sent = sunday
+                await session.commit()
+                continue
+            try:
+                text = await weekly.summary(deps, session, user, sunday)
+                if text is not None:
+                    if user.weekly_enabled:
+                        await send_html(deps.bot, user.id, text)
+                        await history.note_bot_message(session, user.id, text)
+                    else:
+                        await send_html(deps.bot, user.id, weekly.OFFER, weekly_offer_keyboard())
+                        user.weekly_offered = True
+                    sent += 1
+            except TelegramForbiddenError:
+                log.info("пользователь %s заблокировал бота, итоги недели не отправлены", user.id)
+            except TelegramAPIError as exc:
+                # Временный сбой: попробуем на следующей минуте, пока не вышли сутки.
+                log.warning("не удалось отправить итоги недели пользователю %s: %s", user.id, exc)
+                await session.rollback()
+                continue
+            except Exception:
+                log.exception("ошибка при подготовке итогов недели пользователя %s", user.id)
+            user.weekly_last_sent = sunday
+            await session.commit()
+    return sent
 
 
 # --- уборка ---

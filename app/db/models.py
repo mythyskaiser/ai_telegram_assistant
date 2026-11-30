@@ -67,6 +67,16 @@ class User(Base):
     # Значение — до какого момента; null — пока сам не включит. Данные при этом не удаляются.
     frozen_features: Mapped[dict[str, Any] | None] = mapped_column(JSON)
 
+    # Итоги недели по воскресеньям: человек включает их сам, бот один раз предлагает.
+    weekly_enabled: Mapped[bool] = mapped_column(default=False, server_default=text("0"))
+    weekly_offered: Mapped[bool] = mapped_column(default=False, server_default=text("0"))
+    # Дата воскресенья, за которое итоги уже обработаны (отправлены или предложены).
+    weekly_last_sent: Mapped[dt.date | None] = mapped_column(Date)
+
+    # Своё нижнее меню: {"keys": ["today", "mail"], "columns": 1, "phrases": ["Курс доллара"]}.
+    # None — меню по умолчанию.
+    menu_layout: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+
     # Новости из каналов: время ежедневной сводки (None — только по запросу) и момент
     # последней сводки, с которого отсчитывается следующая.
     news_time: Mapped[str | None] = mapped_column(String(5))
@@ -131,6 +141,9 @@ class ShoppingItem(Base):
     title: Mapped[str] = mapped_column(String(255))
     quantity: Mapped[str | None] = mapped_column(String(64))
     is_done: Mapped[bool] = mapped_column(default=False)
+    # Отмеченная позиция, которую человек убрал из списка кнопкой «Убрать отмеченные». Она
+    # больше не показывается, но остаётся для итогов дня и недели; через месяц удаляется.
+    hidden: Mapped[bool] = mapped_column(default=False, server_default=text("0"))
     created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
     done_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
 
@@ -145,6 +158,7 @@ class TodoItem(Base):
     title: Mapped[str] = mapped_column(String(255))
     due_date: Mapped[dt.date | None] = mapped_column(Date)
     is_done: Mapped[bool] = mapped_column(default=False)
+    hidden: Mapped[bool] = mapped_column(default=False, server_default=text("0"))
     created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
     done_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
 

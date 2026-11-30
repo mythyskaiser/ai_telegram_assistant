@@ -310,7 +310,7 @@ async def test_photo_is_shown_to_the_model_but_not_stored(
     llm.say("На афише концерт 5 декабря в 19:00. Добавить в календарь?")
     await tg.photo("photo1")
 
-    content = llm.requests[0]["messages"][-1]["content"]
+    content = llm.said(0)["content"]
     assert content[0] == {"type": "text", "text": NO_CAPTION}
     # Берётся самый большой размер фото: на нём читается мелкий текст.
     assert content[1]["image_url"]["url"] == "data:image/jpeg;base64,/9ggYmlnIHBob3Rv"
@@ -336,7 +336,7 @@ async def test_document_text_and_caption_reach_the_model(
     llm.say("Добавил молоко и хлеб.")
     await tg.document("doc1", "Список.docx", caption="занеси в покупки")
 
-    content = llm.requests[0]["messages"][-1]["content"]
+    content = llm.said(0)["content"]
     assert content == "занеси в покупки\n\n[Файл «Список.docx»]\nКупить: молоко, хлеб, сыр"
     assert [item["title"] for item in llm.tool_results()[-1]["added"]] == ["Молоко", "Хлеб"]
     assert telegram.last_text == "Добавил молоко и хлеб."
@@ -354,7 +354,7 @@ async def test_album_is_handled_as_one_message(
     )
 
     assert len(llm.requests) == 1
-    content = llm.requests[0]["messages"][-1]["content"]
+    content = llm.said(0)["content"]
     assert [part["type"] for part in content] == ["text", "image_url", "image_url"]
     assert content[0]["text"] == "что на фото?"
     assert deps.albums == {}

@@ -105,7 +105,7 @@ async def test_text_goes_to_agent_and_reply_is_safe_html(
     )
     await tg.text("добавь дело позвонить в банк")
     assert telegram.last_text == "<b>Добавил</b> дело: позвонить в банк &lt;срочно&gt;"
-    assert llm.requests[0]["messages"][-1] == {
+    assert llm.said(0) == {
         "role": "user",
         "content": "добавь дело позвонить в банк",
     }
@@ -158,7 +158,7 @@ async def test_voice_is_transcribed_and_processed(
     await tg.voice()
 
     assert telegram.texts[-2:] == ["🎙 <i>что мне купить</i>", "Список покупок пуст"]
-    assert llm.requests[0]["messages"][-1]["content"] == "что мне купить"
+    assert llm.said(0)["content"] == "что мне купить"
 
     await tg.voice(duration=3600)
     assert "длиннее" in telegram.last_text

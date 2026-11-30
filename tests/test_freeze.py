@@ -8,7 +8,6 @@ from typing import Any, get_args
 from sqlalchemy import select
 
 from app import features
-from app.bot import freeze
 from app.bot.keyboards import (
     BTN_HABITS,
     BTN_NEWS,
@@ -18,6 +17,7 @@ from app.bot.keyboards import (
     FeatureCb,
     HabitCb,
 )
+from app.bot.sending import MENU_UPDATED
 from app.db.models import MailContact, NewsChannel, PendingAction, Reminder, User
 from app.deps import Deps
 from app.llm.prompts import MEMORY_FROZEN
@@ -69,7 +69,7 @@ def tool_names(llm: FakeLLM, request_index: int = -1) -> set[str]:
 
 
 def system_prompt(llm: FakeLLM, request_index: int = -1) -> str:
-    return llm.requests[request_index]["messages"][0]["content"]
+    return llm.context(request_index)
 
 
 def test_feature_keys_of_the_tool_match_the_catalog() -> None:
@@ -97,7 +97,7 @@ async def test_features_screen_freezes_and_returns_a_feature(
     assert "❄️ Привычки" in [b.text for b in buttons(edited)]
     # Кнопка замороженной функции пропадает из нижнего меню.
     menu = telegram.of("SendMessage")[-1]
-    assert menu.text == freeze.MENU_UPDATED
+    assert menu.text == MENU_UPDATED
     assert BTN_HABITS not in menu_labels(menu) and BTN_TODO in menu_labels(menu)
 
     telegram.clear()
@@ -369,7 +369,7 @@ async def test_assistant_freezes_features_by_words(
     assert "Замороженные функции: нет." in system_prompt(llm, 0)
     answer, menu = telegram.of("SendMessage")[-2:]
     assert answer.text == "Заморозил привычки и новости."
-    assert menu.text == freeze.MENU_UPDATED
+    assert menu.text == MENU_UPDATED
     assert not {BTN_HABITS, BTN_NEWS} & set(menu_labels(menu))
 
     # В следующем разговоре модель знает, что заморожено, и не видит каналов для новостей.
@@ -458,7 +458,7 @@ async def test_assistant_asks_with_buttons_before_stopping_other_features(
     await tg.text("да")
     assert await frozen(deps) == {"calendar"}
     menu, done = telegram.of("SendMessage")
-    assert menu.text == freeze.MENU_UPDATED and BTN_WEEK not in menu_labels(menu)
+    assert menu.text == MENU_UPDATED and BTN_WEEK not in menu_labels(menu)
     assert done.text == (
         "❄️ Заморожено: «Календарь». Вместе с этим остановлено: «План дня». Данные на месте, "
         "вернуть — /features."

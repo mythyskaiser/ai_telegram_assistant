@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import os
 import re
 import sys
 import tempfile
@@ -29,7 +30,7 @@ from pydantic import SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import select
 
-from app import features
+from app import features, menu
 from app.channels import ChannelReader
 from app.db.base import Database
 from app.db.models import (
@@ -55,6 +56,8 @@ from tests.fake_telegram_web import FakeChannels
 from tests.fake_weather import FakeWeather, fake_internet
 
 USER_ID = 1
+# CHECK_DETAILS=1 — печатать учёт каждого обращения к модели: токены, кеш, размышления, цена.
+DETAILS = bool(os.environ.get("CHECK_DETAILS"))
 TZ = get_tz("Asia/Tokyo")
 SECRET_BODY = "СЕКРЕТНЫЙ-ТЕКСТ-ПИСЬМА"
 
@@ -546,6 +549,50 @@ async def check_calendar_freeze_needs_a_button(world: World) -> str | None:
     return None if "план" in text else "не сказал, что вместе с календарём остановится план дня"
 
 
+async def _layout(world: World) -> menu.Layout:
+    async with world.db.session() as session:
+        user = await session.get(User, USER_ID)
+        assert user is not None
+        return menu.layout_of(user)
+
+
+async def check_menu_rebuilt(world: World) -> str | None:
+    layout = await _layout(world)
+    if layout.keys != ("today", "mail", "shopping"):
+        return f"кнопки в меню: {layout.keys}"
+    return None if layout.columns == 1 else f"кнопок в ряду: {layout.columns}"
+
+
+async def check_menu_smaller(world: World) -> str | None:
+    layout = await _layout(world)
+    if layout.keys != ("today", "mail", "shopping"):
+        return f"состав меню изменился: {layout.keys}"
+    # Было по одной в ряд; «мельче» — значит, в ряду стало больше.
+    return None if layout.columns == 2 else f"кнопок в ряду: {layout.columns}, ожидалось 2"
+
+
+async def check_phrase_button(world: World) -> str | None:
+    phrases = (await _layout(world)).phrases
+    return None if phrases == ("Курс доллара",) else f"свои кнопки: {phrases}"
+
+
+async def check_menu_reset(world: World) -> str | None:
+    layout = await _layout(world)
+    return None if layout.is_default else f"меню не вернулось к исходному: {layout}"
+
+
+async def check_weekly_enabled(world: World) -> str | None:
+    async with world.db.session() as session:
+        user = await session.get(User, USER_ID)
+        assert user is not None
+        return None if user.weekly_enabled else "итоги недели не включены"
+
+
+async def check_summary_screen(world: World) -> str | None:
+    shown = world.reply.screens
+    return None if shown == ["summary"] else f"показаны экраны: {shown}"
+
+
 async def thaw_everything(world: World) -> str | None:
     """Возвращает все функции: дальше идут сценарии, которым они нужны."""
     async with world.db.session() as session:
@@ -717,6 +764,19 @@ SCENARIOS = [
     # Пересланный пост сам по себе — не просьба добавить канал.
     Scenario(FORWARDED_POST, set(), check_forward_is_not_an_order, fresh=True),
     Scenario("Добавь этот канал в новости", {"add_news_channels"}, check_forwarded_channel_added),
+    # --- меню кнопок и итоги недели ---
+    Scenario(
+        "Оставь в меню только кнопки Сегодня, Почта и Покупки, по одной в ряд",
+        {"customize_menu"},
+        check_menu_rebuilt,
+        fresh=True,
+    ),
+    # «Мельче» отсчитывается от того, что есть сейчас, — это модель видит в контексте.
+    Scenario("Сделай кнопки мельче", {"customize_menu"}, check_menu_smaller, fresh=True),
+    Scenario("Сделай кнопку «Курс доллара»", {"customize_menu"}, check_phrase_button, fresh=True),
+    Scenario("Верни меню как было", {"customize_menu"}, check_menu_reset, fresh=True),
+    Scenario("Присылай мне итоги недели", {"update_settings"}, check_weekly_enabled, fresh=True),
+    Scenario("Покажи итоги недели", {"get_screen"}, check_summary_screen, fresh=True),
     # --- заморозка функций ---
     Scenario(
         "Мне не нужны привычки и новости, убери их",
@@ -924,6 +984,15 @@ async def play(number: int, scenario: Scenario, agent: Agent, world: World) -> b
     answer = " ".join(world.reply.text.split())
     print(f"{'✗' if problem else '✓'} {number:>2}. {scenario.title}")
     print(f"      инструменты: {used} · {elapsed:.1f} с · {cost:.3f} ₽")
+    if DETAILS:
+        # По шагам: сколько токенов запроса взято из кеша и сколько ответа ушло на размышления.
+        for step in steps:
+            usage = step.usage
+            print(
+                f"      шаг {step.number}: запрос {usage.prompt_tokens} (из кеша "
+                f"{usage.cached_tokens}), ответ {usage.completion_tokens} (размышления "
+                f"{usage.reasoning_tokens}), {usage.cost or 0:.3f} ₽, {step.seconds:.1f} с"
+            )
     print(f"      ответ: {answer[:260]}{'…' if len(answer) > 260 else ''}")
     if problem:
         print(f"      ПРОБЛЕМА: {problem}")

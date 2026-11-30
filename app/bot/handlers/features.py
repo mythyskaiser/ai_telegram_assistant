@@ -11,7 +11,7 @@ from app import features
 from app.bot import freeze
 from app.bot.formatting import esc
 from app.bot.keyboards import FeatureCb, feature_choice_keyboard
-from app.bot.sending import edit_or_ignore
+from app.bot.sending import edit_or_ignore, menu_state, refresh_menu
 from app.db.models import User
 from app.services import freezing
 from app.services.freezing import Outcome
@@ -36,7 +36,7 @@ async def on_feature(
         return
     now = utcnow()
     action = callback_data.action
-    menu_before = freeze.menu_keys(user)
+    menu_before = menu_state(user)
     frozen = features.frozen_keys(user, now)
     waiting = features.missing_requirements(user, now)
 
@@ -90,4 +90,4 @@ async def on_feature(
         await edit_or_ignore(query, text, keyboard)
     await query.answer(notice[:190] or None)
     if query.bot is not None:
-        await freeze.refresh_menu(query.bot, user, menu_before)
+        await refresh_menu(query.bot, user, menu_before)

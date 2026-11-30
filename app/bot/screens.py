@@ -13,7 +13,7 @@ from typing import Literal, get_args
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import features
-from app.bot import freeze, views
+from app.bot import freeze, views, weekly
 from app.bot.sending import send_html
 from app.db.models import User
 from app.deps import Deps
@@ -38,6 +38,9 @@ ScreenName = Literal[
     "subscriptions",
     "news",
     "contacts",
+    "features",
+    "menu",
+    "summary",
 ]
 SCREEN_NAMES: tuple[str, ...] = get_args(ScreenName)
 
@@ -111,6 +114,12 @@ async def send_screen(deps: Deps, session: AsyncSession, user: User, name: str) 
         text, keyboard = await views.news_view(deps, session, user)
     elif name == "contacts":
         text, keyboard = await views.contacts_view(deps, session, user)
+    elif name == "features":
+        text, keyboard = freeze.features_view(user)
+    elif name == "menu":
+        text, keyboard = views.menu_view(user)
+    elif name == "summary":
+        text, keyboard = await weekly.summary_view(deps, session, user)
     else:
         return
     await send_html(deps.bot, user.id, text, keyboard)

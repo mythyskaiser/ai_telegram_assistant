@@ -13,13 +13,13 @@ from aiogram.types import Message
 from aiogram.utils.chat_action import ChatActionSender
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.bot import freeze
+from app.bot import nextsteps
 from app.bot.formatting import esc
 from app.bot.handlers.confirm import confirm_by_words
 from app.bot.handlers.feedback import forward_feedback
 from app.bot.news import run_digest
 from app.bot.screens import send_screen
-from app.bot.sending import send_agent_reply, send_html
+from app.bot.sending import menu_state, refresh_menu, send_agent_reply, send_html
 from app.bot.trace import format_trace
 from app.db.models import User
 from app.deps import Deps
@@ -61,7 +61,7 @@ async def process_text(
         # Короткое «да» или «нет» сразу после вопроса с кнопками — это ответ на него.
         if not attachments and await confirm_by_words(message, text, deps, session, user):
             return
-        menu_before = freeze.menu_keys(user)
+        menu_before = menu_state(user)
         try:
             async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
                 reply = await deps.agent.run(session, user, text, attachments)
@@ -84,9 +84,12 @@ async def process_text(
         f"{spent:.3f} ₽" if spent is not None else "неизвестна",
         ", ".join(reply.tools_used) or "нет",
     )
-    await send_agent_reply(message, reply)
+    steps = await nextsteps.suggest(deps, session, user, reply)
+    for step in steps:
+        await activity.record(session, user.id, deps.stats_day(), "hint", step.key)
+    await send_agent_reply(message, reply, nextsteps.keyboard(steps))
     # Ассистент мог заморозить или вернуть функцию — тогда кнопки меню уже другие.
-    await freeze.refresh_menu(message.bot, user, menu_before)
+    await refresh_menu(message.bot, user, menu_before)
     if user.debug_enabled and reply.steps:
         await send_html(message.bot, message.chat.id, format_trace(reply.steps))
     for screen in reply.screens:

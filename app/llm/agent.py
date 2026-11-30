@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import logging
 import time
 from collections.abc import Sequence
@@ -20,7 +21,7 @@ from app.db.models import LlmCall, User
 from app.errors import LLMError
 from app.files import Attachment
 from app.google.gateway import GoogleGateway
-from app.llm.prompts import build_system_prompt
+from app.llm.prompts import SYSTEM_RULES, build_context
 from app.llm.tools.registry import (
     Confirmation,
     SavedFact,
@@ -40,6 +41,23 @@ EMPTY_REPLY = "Не получилось сформулировать ответ
 LLM_ATTEMPTS = 2
 
 
+@dataclass(frozen=True)
+class ToolCall:
+    """Выполненный вызов инструмента целиком: по нему бот предлагает кнопки следующего шага."""
+
+    name: str
+    arguments: dict[str, Any]
+    result: dict[str, Any]
+
+
+def _as_dict(raw: str | None) -> dict[str, Any]:
+    try:
+        value = json.loads(raw or "{}")
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 @dataclass
 class AgentReply:
     text: str
@@ -54,6 +72,8 @@ class AgentReply:
     # Нужно подготовить и прислать сводку новостей из каналов.
     news_digest: bool = False
     tools_used: list[str] = field(default_factory=list)
+    # Что именно сделали инструменты — с аргументами и результатами.
+    calls: list[ToolCall] = field(default_factory=list)
     # Обращения к модели, из которых сложился ответ: токены, стоимость, выбранные инструменты.
     steps: list[Step] = field(default_factory=list)
 
@@ -135,7 +155,7 @@ class Agent:
             limits=self._limits,
         )
         account = await self._google.account(session, user.id)
-        system = build_system_prompt(
+        context = build_context(
             user,
             now_for(user),
             account,
@@ -156,11 +176,20 @@ class Agent:
             {"role": "user", "content": user_text_for_history(text, attachments)}
         ]
         request = {"role": "user", "content": user_content(text, attachments)}
-        messages = [{"role": "system", "content": system}, *past, request]
+        # Правила неизменны, а контекст (время, настройки, факты) идёт последним, после
+        # реплики пользователя: так начало запроса совпадает у всех и всегда, и провайдер
+        # берёт его из кеша. Ставить контекст сразу за правилами нельзя — см. app.llm.prompts.
+        messages = [
+            {"role": "system", "content": SYSTEM_RULES},
+            *past,
+            request,
+            {"role": "system", "content": context},
+        ]
         # Модель получает инструменты только тех функций, которые у человека включены.
         allowed = features.allowed_tools(user, utcnow())
         tools = self._registry.schemas(allowed)
         tools_used: list[str] = []
+        done: list[ToolCall] = []
         steps: list[Step] = []
         # Чтение истории завершено; не держим транзакцию открытой, пока отвечает LLM.
         await session.commit()
@@ -197,6 +226,11 @@ class Agent:
                     call.function.name, call.function.arguments, ctx, allowed
                 )
                 results.append({"role": "tool", "tool_call_id": call.id, "content": output})
+                done.append(
+                    ToolCall(
+                        call.function.name, _as_dict(call.function.arguments), _as_dict(output)
+                    )
+                )
                 step.calls.append(
                     ToolTrace(
                         call.function.name,
@@ -256,6 +290,7 @@ class Agent:
             feedback_ids=ctx.feedback_ids,
             news_digest=ctx.news_digest,
             tools_used=tools_used,
+            calls=done,
             steps=steps,
         )
 

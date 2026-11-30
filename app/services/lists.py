@@ -10,7 +10,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import ShoppingItem, TodoItem
@@ -71,13 +71,24 @@ def matches_title(query: str, title: str) -> bool:
 
 
 async def get_items(
-    session: AsyncSession, user_id: int, kind: ListKind, *, include_done: bool = False
+    session: AsyncSession,
+    user_id: int,
+    kind: ListKind,
+    *,
+    include_done: bool = False,
+    include_hidden: bool = False,
 ) -> list[Item]:
-    """Сначала невыполненные в порядке добавления, затем выполненные."""
+    """Сначала невыполненные в порядке добавления, затем выполненные.
+
+    `include_hidden` — вместе с отмеченными позициями, которые человек уже убрал из списка:
+    они нужны только итогам дня и недели.
+    """
     model = _MODELS[kind]
     stmt = select(model).where(model.user_id == user_id)
     if not include_done:
         stmt = stmt.where(model.is_done.is_(False))
+    if not include_hidden:
+        stmt = stmt.where(model.hidden.is_(False))
     stmt = stmt.order_by(model.is_done, model.id)
     return list((await session.scalars(stmt)).all())
 
@@ -180,9 +191,16 @@ async def remove(session: AsyncSession, items: Iterable[Item]) -> None:
 
 
 async def clear_done(session: AsyncSession, user_id: int, kind: ListKind) -> int:
+    """Убирает отмеченные позиции из списка. Возвращает их число.
+
+    Позиции не удаляются, а прячутся: по ним считаются итоги дня и недели. Насовсем их
+    убирает ежедневная уборка, когда им исполняется месяц.
+    """
     model = _MODELS[kind]
     result = await session.execute(
-        delete(model).where(model.user_id == user_id, model.is_done.is_(True))
+        update(model)
+        .where(model.user_id == user_id, model.is_done.is_(True), model.hidden.is_(False))
+        .values(hidden=True)
     )
     return result.rowcount or 0
 

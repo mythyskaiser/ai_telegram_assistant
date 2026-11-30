@@ -91,7 +91,7 @@ async def test_contacts_are_added_and_removed_by_words(
     await tg.text("запиши ещё раз виталия как шефа")
     assert llm.tool_results()[-1]["already_added"] == [{"name": "Виталий (шеф)", "email": VITALY}]
     assert len(await stored(deps)) == 2
-    system = llm.requests[-1]["messages"][0]["content"]
+    system = llm.context()
     assert (
         f"Важные отправители почты: Иванов Виталий <{VITALY}>; Бухгалтерия <buh@firm.ru>." in system
     )

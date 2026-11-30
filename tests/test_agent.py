@@ -78,10 +78,13 @@ async def test_tool_call_then_answer(deps: Deps, user: User, llm: FakeLLM) -> No
 
     first, second = llm.requests
     assert first["model"] == "test-model"
-    assert [m["role"] for m in first["messages"]] == ["system", "user"]
+    # Правила, реплика и контекст этого запроса.
+    assert [m["role"] for m in first["messages"]] == ["system", "user", "system"]
     assert {t["function"]["name"] for t in first["tools"]} == set(registry.names)
     # Во втором запросе модель видит свой вызов и результат инструмента.
-    assert [m["role"] for m in second["messages"]] == ["system", "user", "assistant", "tool"]
+    assert [m["role"] for m in second["messages"]] == [
+        "system", "user", "system", "assistant", "tool",
+    ]  # fmt: skip
     assert [i["title"] for i in llm.tool_results()[0]["added"]] == ["Молоко", "Хлеб"]
 
 
@@ -90,7 +93,7 @@ async def test_system_prompt_has_local_time_and_google_status(
 ) -> None:
     llm.say("ок")
     await ask(deps, user, "привет")
-    system = llm.requests[0]["messages"][0]["content"]
+    system = llm.context(0)
     now = now_for(user)
     assert "Asia/Tokyo (UTC+09:00)" in system
     assert now.date().isoformat() in system
@@ -104,7 +107,7 @@ async def test_history_gives_context_to_next_turn(deps: Deps, user: User, llm: F
     await ask(deps, user, "а ещё?")
 
     roles = [m["role"] for m in llm.requests[-1]["messages"]]
-    assert roles == ["system", "user", "assistant", "tool", "assistant", "user"]
+    assert roles == ["system", "user", "assistant", "tool", "assistant", "user", "system"]
     async with deps.db.session() as session:
         stored = (await session.scalars(select(ChatMessage))).all()
         assert len(stored) == 6

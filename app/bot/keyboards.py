@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -13,24 +13,28 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     KeyboardButton,
     ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
 
+from app import features, menu
 from app.bot.formatting import alarm_line, habit_label, item_label
 from app.db.models import MailContact, NewsChannel, Reminder, User, UserFact, WebSubscription
 from app.services.dates import Upcoming
 from app.services.habits import HabitState
 from app.services.lists import Item, ListKind
+from app.timeutils import utcnow
 
-BTN_TODAY = "📅 Сегодня"
-BTN_WEEK = "🗓 Неделя"
-BTN_MAIL = "📬 Почта"
-BTN_SHOP = "🛒 Покупки"
-BTN_TODO = "✅ Дела"
-BTN_ALARMS = "⏰ Будильники"
-BTN_HABITS = "🔥 Привычки"
-BTN_SETTINGS = "⚙️ Настройки"
-BTN_NEWS = "📰 Новости"
-BTN_IDEA = "💡 Идея"
+# Тексты стандартных кнопок меню берутся из справочника: по ним бот узнаёт нажатие.
+BTN_TODAY = menu.BY_KEY["today"].label
+BTN_WEEK = menu.BY_KEY["week"].label
+BTN_MAIL = menu.BY_KEY["mail"].label
+BTN_SHOP = menu.BY_KEY["shopping"].label
+BTN_TODO = menu.BY_KEY["todo"].label
+BTN_ALARMS = menu.BY_KEY["alarms"].label
+BTN_HABITS = menu.BY_KEY["habits"].label
+BTN_SETTINGS = menu.BY_KEY["settings"].label
+BTN_NEWS = menu.BY_KEY["news"].label
+BTN_IDEA = menu.BY_KEY["idea"].label
 # Прежняя подпись кнопки: она остаётся на клавиатурах, которые бот показал раньше.
 BTN_IDEA_OLD = "💡 Идея для разработчиков"
 
@@ -108,15 +112,30 @@ class FeatureCb(CallbackData, prefix="ft"):
     action: str
 
 
+class NextCb(CallbackData, prefix="nx"):
+    """Кнопка следующего шага под ответом ассистента."""
+
+    # screen — открыть экран (ref — его имя); say — отправить ассистенту готовую фразу (ref —
+    # её ключ); remind и undo — напомнить о только что созданном событии или отменить его
+    # (ref — идентификатор отложенного действия).
+    action: str
+    ref: str = ""
+
+
+class WeeklyCb(CallbackData, prefix="wk"):
+    action: str  # on — присылать итоги недели по воскресеньям, off — не нужно
+
+
+class MenuCb(CallbackData, prefix="mn"):
+    # toggle — показать или убрать кнопку (value — её ключ); cols — кнопок в ряду; add — своя
+    # кнопка-фраза; drop — убрать свою кнопку (value — её номер); reset — как было.
+    action: str
+    value: str = ""
+
+
 # Какой функции принадлежит кнопка меню: у замороженной функции кнопка пропадает.
 MENU_FEATURES: dict[str, str] = {
-    BTN_WEEK: "calendar",
-    BTN_MAIL: "mail",
-    BTN_SHOP: "shopping",
-    BTN_TODO: "todo",
-    BTN_ALARMS: "alarms",
-    BTN_HABITS: "habits",
-    BTN_NEWS: "news",
+    button.label: button.feature for button in menu.BUTTONS if button.feature is not None
 }
 # Какой функции принадлежат кнопки под сообщениями — по началу их данных.
 CALLBACK_FEATURES: dict[str, str] = {
@@ -130,25 +149,52 @@ CALLBACK_FEATURES: dict[str, str] = {
 }
 
 
-MENU_BUTTONS = (
-    BTN_TODAY, BTN_WEEK, BTN_MAIL, BTN_SHOP, BTN_TODO, BTN_ALARMS, BTN_HABITS, BTN_NEWS,
-    BTN_SETTINGS, BTN_IDEA,
-)  # fmt: skip
-
-
-def main_menu(active: Collection[str] | None = None) -> ReplyKeyboardMarkup:
-    """Нижнее меню. `active` — включённые функции: кнопки замороженных в меню не попадают."""
-    labels = [
-        label
-        for label in MENU_BUTTONS
-        if active is None or MENU_FEATURES.get(label, "") in ("", *active)
-    ]
-    rows = [labels[index : index + 2] for index in range(0, len(labels), 2)]
+def main_menu(user: User) -> ReplyKeyboardMarkup | ReplyKeyboardRemove:
+    """Нижнее меню этого человека: его кнопки, по сколько в ряду он выбрал."""
+    rows = menu.rows(user, utcnow())
+    if not rows:
+        return ReplyKeyboardRemove()  # человек убрал все кнопки
     return ReplyKeyboardMarkup(
         keyboard=[[KeyboardButton(text=label) for label in row] for row in rows],
         resize_keyboard=True,
         input_field_placeholder="Спроси или попроси что-нибудь…",
     )
+
+
+def menu_keyboard(user: User) -> InlineKeyboardMarkup:
+    """Экран настройки меню: кнопка на каждую стандартную, число в ряду и свои фразы."""
+
+    def button(text: str, action: str, value: str = "") -> InlineKeyboardButton:
+        return InlineKeyboardButton(
+            text=_short(text), callback_data=MenuCb(action=action, value=value).pack()
+        )
+
+    layout = menu.layout_of(user)
+    active = features.active_keys(user, utcnow())
+    toggles = []
+    for item in menu.BUTTONS:
+        if item.key not in layout.keys:
+            mark = "▫️"
+        elif item.feature is not None and item.feature not in active:
+            mark = "❄️"  # выбрана, но её функция заморожена — в меню кнопки сейчас нет
+        else:
+            mark = "✅"
+        toggles.append(button(f"{mark} {item.title}", "toggle", item.key))
+    rows = [toggles[index : index + 2] for index in range(0, len(toggles), 2)]
+    rows.append(
+        [
+            button(f"{'● ' if layout.columns == count else ''}В ряд: {count}", "cols", str(count))
+            for count in menu.COLUMN_CHOICES
+        ]
+    )
+    rows += [
+        [button(f"✖ «{phrase}»", "drop", str(index))] for index, phrase in enumerate(layout.phrases)
+    ]
+    footer = [button("↩️ Как было", "reset")]
+    if len(layout.phrases) < menu.MAX_PHRASES:
+        footer.insert(0, button("➕ Своя кнопка", "add"))
+    rows.append(footer)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def features_keyboard(states: Sequence[tuple[str, str, str]]) -> InlineKeyboardMarkup:
@@ -516,11 +562,40 @@ def settings_keyboard(user: User, *, google_connected: bool) -> InlineKeyboardMa
         ],
         [
             button(f"📬 Письма: {'вкл' if user.mail_alerts_enabled else 'выкл'}", "mail"),
-            button("🌍 Город и пояс", "tz"),
+            button(f"📊 Итоги недели: {'вкл' if user.weekly_enabled else 'выкл'}", "weekly"),
         ],
+        [button("🌍 Город и пояс", "tz")],
     ]
     if google_connected:
         rows.append([button("🗓 Календари", "calendars"), button("🔌 Отключить Google", "google")])
     else:
         rows.append([button("🔗 Подключить Google", "google")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def weekly_offer_keyboard() -> InlineKeyboardMarkup:
+    """Кнопки под предложением присылать итоги недели."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📊 Присылать", callback_data=WeeklyCb(action="on").pack()
+                ),
+                InlineKeyboardButton(text="Не нужно", callback_data=WeeklyCb(action="off").pack()),
+            ]
+        ]
+    )
+
+
+def weekly_subscribe_keyboard() -> InlineKeyboardMarkup:
+    """Кнопка под итогами, открытыми по команде: получать их самому каждую неделю."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📊 Присылать по воскресеньям",
+                    callback_data=WeeklyCb(action="on").pack(),
+                )
+            ]
+        ]
+    )

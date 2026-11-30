@@ -97,7 +97,7 @@ class LLMStub:
         body = await request.json()
         self.requests.append(body)
         self.auth.append(request.headers.get("Authorization", ""))
-        if body["messages"][-1]["role"] == "user":
+        if not any(message["role"] == "tool" for message in body["messages"]):
             arguments = json.dumps({"items": [{"title": "молоко", "quantity": "2 л"}]})
             message: dict[str, Any] = {
                 "role": "assistant",
@@ -183,7 +183,9 @@ async def test_real_process_handles_a_message_end_to_end(tmp_path: Path) -> None
     assert llm.auth == ["Bearer e2e-key"] * 2
     assert first["model"] == "openai/gpt-6-luna-pro"
     assert len(first["tools"]) >= 20 and first["tool_choice"] == "auto"
-    assert first["messages"][-1] == {"role": "user", "content": "добавь молоко 2 литра"}
+    # Реплика пользователя, а за ней — контекст запроса.
+    assert first["messages"][-2] == {"role": "user", "content": "добавь молоко 2 литра"}
+    assert first["messages"][-1]["role"] == "system"
     tool_message = second["messages"][-1]
     assert tool_message["role"] == "tool" and tool_message["tool_call_id"] == "call_1"
     assert json.loads(tool_message["content"])["added"][0]["title"] == "Молоко"

@@ -7,14 +7,13 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import features
 from app.bot.formatting import esc
 from app.bot.keyboards import main_menu
 from app.db.models import User
 from app.deps import Deps
 from app.services import history
 from app.services.users import tz_of
-from app.timeutils import tz_offset, utcnow
+from app.timeutils import tz_offset
 
 router = Router(name="start")
 
@@ -55,7 +54,8 @@ HELP = (
     "/news — новости из Telegram-каналов одной статьёй\n"
     "/subs — регулярные сводки из интернета\n"
     "/morning — утреннее сообщение прямо сейчас\n"
-    "/evening — итоги дня и планы на завтра прямо сейчас\n\n"
+    "/evening — итоги дня и планы на завтра прямо сейчас\n"
+    "/summary — итоги недели: что сделано и что впереди\n\n"
     "<b>Я пишу сам</b>\n"
     "Утром — погода, план дня и письма; вечером — итоги и планы на завтра. Напоминаю о "
     "встречах, важных датах, сроках дел и важных письмах. Время и всё остальное — в /settings.\n\n"
@@ -75,6 +75,7 @@ HELP = (
     "/calendars — выбрать рабочий и семейный календари\n"
     "/settings — город, утро и вечер, напоминания, уведомления\n"
     "/features — заморозить ненужные функции и вернуть их\n"
+    "/menu — собрать своё меню кнопок: какие, по сколько в ряду, свои кнопки-фразы\n"
     "/debug — показывать, из каких шагов сложился ответ\n"
     "/reset — забыть контекст разговора\n"
     "/idea — предложить идею или сообщить о проблеме разработчикам\n"
@@ -110,8 +111,7 @@ async def cmd_start(message: Message, deps: Deps, session: AsyncSession, user: U
         )
     lines.append(place)
     lines.append(_schedule_line(user) + "\nВсе возможности — /help")
-    menu = main_menu(features.active_keys(user, utcnow()))
-    await message.answer("\n\n".join(lines), reply_markup=menu)
+    await message.answer("\n\n".join(lines), reply_markup=main_menu(user))
 
 
 def _schedule_line(user: User) -> str:
@@ -140,7 +140,7 @@ ADMIN_HELP = (
 @router.message(Command("help"))
 async def cmd_help(message: Message, deps: Deps, user: User) -> None:
     text = HELP + (ADMIN_HELP if deps.is_admin(user.id) else "")
-    await message.answer(text, reply_markup=main_menu(features.active_keys(user, utcnow())))
+    await message.answer(text, reply_markup=main_menu(user))
 
 
 @router.message(Command("id"))

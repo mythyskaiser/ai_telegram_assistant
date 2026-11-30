@@ -54,6 +54,11 @@ class UpdateSettingsArgs(ToolArgs):
     mail_alerts: bool | None = Field(
         default=None, description="Присылать ли уведомления о важных письмах."
     )
+    weekly_summary: bool | None = Field(
+        default=None,
+        description="Присылать ли итоги недели по воскресеньям в 20:00: сделанные дела, "
+        "привычки, встречи и то, что впереди.",
+    )
     news_time: str | None = Field(
         default=None,
         description="Время ежедневной сводки новостей из Telegram-каналов в формате ЧЧ:ММ "
@@ -111,6 +116,7 @@ def settings_to_dict(user: User) -> dict[str, Any]:
             user.reminder_lead_minutes if user.event_reminders_enabled else 0
         ),
         "mail_alerts": user.mail_alerts_enabled,
+        "weekly_summary": "sunday 20:00" if user.weekly_enabled else "off",
         "quiet_hours": span(user.quiet_start, user.quiet_end),
         "news_digest": user.news_time or "off",
     }
@@ -223,14 +229,14 @@ async def _change_features(ctx: ToolContext, args: UpdateSettingsArgs) -> dict[s
     """Меняет настройки пользователя: город («я в Москве», «я переехал в Токио»), время
     утреннего и вечернего сообщений («присылай сводку в 8:30», «итоги дня в 22:00», «отключи
     вечерние итоги»), напоминания о событиях («напоминай о встречах за час»), уведомления о
-    важных письмах, ежедневную сводку новостей из каналов («присылай новости каждый день в
-    20:00») и тихие часы — общие или свои для отдельных дней недели («в выходные тихий час
-    с 2 до 10»). Здесь же замораживаются и возвращаются целые функции бота («мне не нужны
-    привычки и новости», «верни почту»). Время может быть любым: «утреннее» сообщение можно
-    получать и в 13:00. Передавай только то, что меняется; несколько настроек — одним вызовом. Если
-    среди полей нет того, о чём просят (например, состав утреннего сообщения), инструмент не
-    вызывай: скажи, что так настроить пока нельзя. Если в ответе есть warning, обязательно
-    передай его суть пользователю.""",
+    важных письмах, итоги недели по воскресеньям, ежедневную сводку новостей из каналов
+    («присылай новости каждый день в 20:00») и тихие часы — общие или свои для отдельных
+    дней недели («в выходные тихий час с 2 до 10»). Здесь же замораживаются и возвращаются
+    целые функции бота («мне не нужны привычки и новости», «верни почту»). Время может быть
+    любым: «утреннее» сообщение можно получать и в 13:00. Передавай только то, что меняется;
+    несколько настроек — одним вызовом. Если среди полей нет того, о чём просят (например,
+    состав утреннего сообщения), инструмент не вызывай: скажи, что так настроить пока нельзя.
+    Если в ответе есть warning, обязательно передай его суть пользователю.""",
 )
 async def update_settings(ctx: ToolContext, args: UpdateSettingsArgs) -> dict[str, Any]:
     if not args.model_fields_set or all(getattr(args, f) is None for f in args.model_fields_set):
@@ -259,6 +265,9 @@ async def update_settings(ctx: ToolContext, args: UpdateSettingsArgs) -> dict[st
             users.set_reminder_lead(user, args.event_reminder_minutes)
         if args.mail_alerts is not None:
             user.mail_alerts_enabled = args.mail_alerts
+        if args.weekly_summary is not None:
+            user.weekly_enabled = args.weekly_summary
+            user.weekly_offered = True  # человек решил сам — предлагать больше незачем
         if args.news_time is not None:
             news.set_news_time(user, args.news_time)
         if args.quiet_hours is not None:

@@ -79,6 +79,11 @@ def format_stats(data: activity.Summary, today_label: str) -> str:
         ]
     else:
         lines.append("Ответов пока не было.")
+    if data.hints_shown:
+        lines.append(
+            f"Кнопки следующего шага: показано {data.hints_shown}, нажато {data.hints_clicked} "
+            f"({_share(data.hints_clicked, data.hints_shown)})"
+        )
     lines.append(f"Ошибок: {data.errors}")
     lines += ["", "<i>Здесь только счётчики: тексты сообщений и имена не хранятся.</i>"]
     return "\n".join(lines)

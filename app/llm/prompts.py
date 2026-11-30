@@ -1,11 +1,26 @@
-"""Системный промпт ассистента."""
+"""Правила ассистента и контекст запроса.
+
+Запрос к модели начинается с неизменной части — описаний инструментов и правил. Всё, что
+меняется (время, настройки и факты о человеке), идёт отдельным сообщением «Контекст» в
+самом конце, после реплики пользователя.
+
+Так устроено ради кеша провайдера: закешированный токен стоит примерно в десять раз
+дешевле обычного. По замерам 30.11.2026 (запрос — 23,4 тыс. токенов):
+
+- время внутри правил: при смене минуты в кеше остаётся 9,7 тыс. токенов, обращение к
+  модели стоит 0,19 ₽ — сообщение берётся из кеша, только если совпало целиком;
+- контекст отдельным сообщением сразу за правилами: 13,3 тыс. токенов, 0,13 ₽ — описания
+  инструментов провайдер ставит после системных сообщений, с которых начинается запрос, и
+  смена времени обесценивает и их;
+- контекст после реплики пользователя: 22,8 тыс. токенов, 0,04 ₽.
+"""
 
 from __future__ import annotations
 
 import datetime as dt
 from collections.abc import Sequence
 
-from app import features
+from app import features, menu
 from app.db.models import GoogleAccount, MailContact, NewsChannel, User, UserFact
 from app.timeutils import MONTHS_GEN, WEEKDAYS, tz_offset
 
@@ -13,7 +28,8 @@ _TEMPLATE = """\
 Ты — персональный ассистент в Telegram. Помогаешь пользователю вести повседневную жизнь: \
 календари, почта, списки покупок и дел, будильники, заметки, привычки, важные даты, погода, \
 присланные фото и документы, сводки из интернета, новости из Telegram-каналов. Текущие \
-дата и время, сведения о пользователе и его настройки — в конце, в разделе «Контекст».
+дата и время, сведения о пользователе и его настройки приходят отдельным сообщением с \
+разделом «Контекст» — оно стоит сразу после реплики пользователя, на которую нужно ответить.
 
 # Как работать
 1. Всё, что касается данных пользователя, узнавай и меняй только через инструменты. Не \
@@ -120,16 +136,18 @@ Telegram-каналы. Если просят об этом — \
 - Письма: отправитель, тема и одна строка сути; сначала те, что выглядят важными.
 - После изменения подтверди одной строкой, что именно сделано, с датой и временем.
 - Команды бота, которые можно подсказать: /today, /week, /mail, /shop, /todo, /habits, /dates, \
-/alarms, /notes, /me, /evening, /news (новости из каналов), /contacts (важные отправители \
-почты), /subs (сводки из интернета), \
+/alarms, /notes, /me, /evening, /summary (итоги недели), /news (новости из каналов), \
+/contacts (важные отправители почты), /subs (сводки из интернета), \
 /idea (идея разработчикам), \
-/settings, /features (заморозить ненужные функции), /connect, /help.
+/settings, /features (заморозить ненужные функции), /menu (настроить кнопки меню), \
+/connect, /help.
 """
 
-# Всё, что меняется от запроса к запросу, собрано здесь и идёт после правил. Так начало
-# запроса — описания инструментов и правила — одинаково для всех людей и в любую минуту, и
-# провайдер берёт его из кеша: по замеру 29.11.2026 это втрое дешевле для этой части.
-_CONTEXT = """
+# Правила одинаковы для всех людей и в любую минуту: в них нет ничего личного и текущего.
+SYSTEM_RULES = _TEMPLATE
+
+# Всё, что меняется от запроса к запросу. Уходит модели отдельным сообщением.
+_CONTEXT = """\
 # Контекст
 Сейчас: {weekday}, {date}, {time}. Часовой пояс пользователя: {timezone} ({offset}).
 Имя пользователя: {name}. Город для погоды: {city}.
@@ -204,6 +222,18 @@ def _frozen_line(user: User, now: dt.datetime) -> str:
     return line
 
 
+def _menu_line(user: User) -> str:
+    """Своё меню кнопок: без этой строки модель не знает, от чего считать «крупнее»."""
+    layout = menu.layout_of(user)
+    if layout.is_default:
+        return ""
+    titles = ", ".join(menu.BY_KEY[key].title for key in layout.keys) or "нет"
+    line = f"Меню кнопок настроено: в ряду {layout.columns}; кнопки: {titles}"
+    if layout.phrases:
+        line += "; свои: " + ", ".join(f"«{phrase}»" for phrase in layout.phrases)
+    return line + "."
+
+
 MEMORY_FROZEN = "Память о пользователе заморожена: факты не используются и не запоминаются."
 
 
@@ -214,7 +244,7 @@ def _facts_block(known_facts: Sequence[UserFact]) -> str:
     return "\n".join(f"[{fact.id}] {fact.text}" for fact in known_facts)
 
 
-def build_system_prompt(
+def build_context(
     user: User,
     now: dt.datetime,
     account: GoogleAccount | None,
@@ -224,7 +254,7 @@ def build_system_prompt(
     news_channels: Sequence[NewsChannel] = (),
     mail_contacts: Sequence[MailContact] = (),
 ) -> str:
-    """`now` — текущее время в поясе пользователя."""
+    """Сообщение «Контекст» для этого запроса. `now` — текущее время в поясе пользователя."""
     active = features.active_keys(user, now.astimezone(dt.UTC))
     # О замороженной функции в контексте остаётся одна строка — что она заморожена.
     details = [_google_line(user, account, google_configured)]
@@ -233,7 +263,10 @@ def build_system_prompt(
     if "contacts" in active:
         details.append(_contacts_line(mail_contacts))
     details.append(_frozen_line(user, now))
-    return _TEMPLATE + _CONTEXT.format(
+    menu_line = _menu_line(user)
+    if menu_line:
+        details.append(menu_line)
+    return _CONTEXT.format(
         weekday=WEEKDAYS[now.weekday()],
         date=f"{now.day} {MONTHS_GEN[now.month - 1]} {now.year} года ({now.date().isoformat()})",
         time=now.strftime("%H:%M"),

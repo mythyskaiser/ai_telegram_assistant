@@ -8,17 +8,26 @@ import re
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, ReplyKeyboardMarkup
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    Message,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+)
 
+from app import menu
 from app.bot.formatting import esc, render_llm_text, split_message
-from app.bot.keyboards import confirm_keyboard, saved_fact_keyboard
+from app.bot.keyboards import confirm_keyboard, main_menu, saved_fact_keyboard
+from app.db.models import User
 from app.llm.agent import AgentReply
+from app.timeutils import utcnow
 
 log = logging.getLogger(__name__)
 
 _TAG_RE = re.compile(r"</?(?:b|i|s|u|code|pre|a)(?:\s[^>]*)?>")
 
-Markup = InlineKeyboardMarkup | ReplyKeyboardMarkup | None
+Markup = InlineKeyboardMarkup | ReplyKeyboardMarkup | ReplyKeyboardRemove | None
 
 
 async def send_html(bot: Bot, chat_id: int, text: str, reply_markup: Markup = None) -> None:
@@ -41,10 +50,15 @@ async def send_html(bot: Bot, chat_id: int, text: str, reply_markup: Markup = No
             )
 
 
-async def send_agent_reply(message: Message, reply: AgentReply) -> None:
-    """Ответ ассистента и, если нужно, отдельные сообщения с кнопками подтверждения."""
+async def send_agent_reply(
+    message: Message, reply: AgentReply, next_steps: InlineKeyboardMarkup | None = None
+) -> None:
+    """Ответ ассистента и, если нужно, отдельные сообщения с кнопками подтверждения.
+
+    `next_steps` — кнопки следующего шага: они прикрепляются под самим ответом.
+    """
     assert message.bot is not None
-    await send_html(message.bot, message.chat.id, render_llm_text(reply.text))
+    await send_html(message.bot, message.chat.id, render_llm_text(reply.text), next_steps)
     for confirmation in reply.confirmations:
         await message.answer(
             f"❓ {render_llm_text(confirmation.text)}",
@@ -57,6 +71,28 @@ async def send_agent_reply(message: Message, reply: AgentReply) -> None:
         await message.answer(
             f"🧠 Запомнил: <i>{esc(fact.text)}</i>", reply_markup=saved_fact_keyboard(fact.fact_id)
         )
+
+
+MENU_UPDATED = "⌨️ Обновил кнопки меню."
+MENU_REMOVED = "⌨️ Убрал кнопки меню. Вернуть их — /menu."
+
+MenuState = tuple[tuple[str, ...], ...]
+
+
+def menu_state(user: User) -> MenuState:
+    """Нижнее меню человека как оно есть сейчас: ряды с текстами кнопок."""
+    return tuple(tuple(row) for row in menu.rows(user, utcnow()))
+
+
+async def refresh_menu(bot: Bot, user: User, before: MenuState) -> None:
+    """Присылает нижнее меню заново, если с момента `before` оно изменилось.
+
+    Telegram меняет нижнее меню только вместе с новым сообщением бота.
+    """
+    state = menu_state(user)
+    if state != before:
+        text = MENU_UPDATED if state else MENU_REMOVED
+        await bot.send_message(user.id, text, reply_markup=main_menu(user))
 
 
 async def edit_or_ignore(

@@ -256,7 +256,7 @@ async def test_assistant_remembers_facts_and_uses_them(
     # В следующем разговоре факт уже в системном сообщении, а повтор не сохраняется дважды.
     llm.call(("remember_fact", {"fact": "жену зовут аня"})).say("Я помню")
     reply = await ask(deps, "напомню: жену зовут Аня")
-    assert f"[{fact_id}] Жену зовут Аня" in llm.requests[-1]["messages"][0]["content"]
+    assert f"[{fact_id}] Жену зовут Аня" in llm.context()
     assert reply.saved_facts == [] and llm.tool_results()[-1]["status"] == "already_known"
 
     llm.call(("forget_fact", {"fact_id": fact_id}), ("forget_fact", {"fact_id": 999})).say("Ок")
@@ -667,7 +667,7 @@ async def test_evening_summary_and_plan_for_tomorrow(
         })
     ).say("Предлагаю так")  # fmt: skip
     await tg.click(EveningCb(action="plan").pack())
-    assert "по свободным окнам" in llm.requests[0]["messages"][-1]["content"]
+    assert "по свободным окнам" in llm.said(0)["content"]
     question = telegram.of("SendMessage")[-1]
     assert "11:30–12:30 — Сдать отчёт (рабочий)" in question.text
     apply, decline = buttons(question)
@@ -882,7 +882,7 @@ def test_tool_count_and_schema_size() -> None:
     from app.llm.tools import registry
 
     schemas = registry.schemas()
-    assert len(schemas) == 44
+    assert len(schemas) == 45
     # Список открывает инструмент чтения: с изменяющим в начале модель делала лишние вызовы.
     assert schemas[0]["function"]["name"] == "get_calendar_events"
-    assert len(json.dumps(schemas, ensure_ascii=False)) < 34_000
+    assert len(json.dumps(schemas, ensure_ascii=False)) < 36_000

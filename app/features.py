@@ -120,7 +120,7 @@ FEATURES: tuple[Feature, ...] = (
 
 # Инструменты, которые есть всегда: через них человек управляет самим ассистентом.
 ALWAYS_ON_TOOLS: frozenset[str] = frozenset(
-    {"get_screen", "update_settings", "forget_conversation", "send_feedback"}
+    {"get_screen", "update_settings", "customize_menu", "forget_conversation", "send_feedback"}
 )
 
 BY_KEY: dict[str, Feature] = {feature.key: feature for feature in FEATURES}

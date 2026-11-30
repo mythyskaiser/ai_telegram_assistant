@@ -7,7 +7,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.bot import views
+from app.bot import views, weekly
 from app.bot.formatting import esc
 from app.bot.handlers.google import (
     NOT_CONFIGURED,
@@ -90,6 +90,14 @@ async def on_settings_button(
             "Буду писать о важных письмах"
             if user.mail_alerts_enabled
             else "Уведомления о письмах выключены"
+        )
+    elif action == "weekly":
+        user.weekly_enabled = not user.weekly_enabled
+        user.weekly_offered = True  # человек решил сам — предлагать больше незачем
+        notice = (
+            f"Итоги недели — {weekly.SCHEDULE_TEXT}"
+            if user.weekly_enabled
+            else "Итоги недели выключены"
         )
     elif action == "lead":
         users.set_reminder_lead(user, int(value))

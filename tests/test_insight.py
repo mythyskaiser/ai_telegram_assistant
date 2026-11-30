@@ -133,6 +133,7 @@ async def test_usage_is_counted_without_texts_and_shown_to_developers(
     await tg.photo("photo1")
     await tg.text("/shop")
     await tg.text("/today")
+    await tg.text("🛒 Покупки")  # кнопка меню — не сообщение, а открытый экран
     await tg.click("ls:shopping:refresh:0")
 
     async with deps.db.session() as session:
@@ -141,7 +142,9 @@ async def test_usage_is_counted_without_texts_and_shown_to_developers(
     assert counted == {
         ("text", ""): 2, ("voice", ""): 1, ("photo", ""): 1,
         ("command", "shop"): 1, ("command", "today"): 1,
-        ("button", "ls"): 1, ("tool", "add_to_shopping_list"): 1,
+        ("button", "ls"): 1, ("tool", "add_to_shopping_list"): 1, ("menu", "shopping"): 1,
+        # Под ответом о покупках была кнопка следующего шага — её показ тоже посчитан.
+        ("hint", "screen:shopping"): 1,
     }  # fmt: skip
     # В счётчиках нет ни слова из сообщений.
     assert all("подарок" not in row.name for row in rows)
@@ -154,12 +157,13 @@ async def test_usage_is_counted_without_texts_and_shown_to_developers(
     assert "Пользователей: 2 (новых за 7 дней: 2)" in text
     assert "Активных: сегодня 2 · за 7 дней 2" in text
     assert "Сообщений: сегодня 4 · за 7 дней 4 (текст 50%, голос 25%, фото 25%, файлы 0%)" in text
-    # Функции названы так же, как в справочнике; покупки: инструмент и команда.
-    assert "1. 🛒 Покупки — 2" in text and "2. 📅 Календарь — 1" in text
+    # Функции названы так же, как в справочнике; покупки: инструмент, команда и кнопка меню.
+    assert "1. 🛒 Покупки — 3" in text and "2. 📅 Календарь — 1" in text
     assert "3 ответа: в среднем" in text and "0.120 ₽" in text
     assert "Всего на модель: 0.36 ₽ за 4 обращений" in text
     assert "Запрос в среднем 20 670 токенов, из кеша 69%" in text
     assert "Без инструментов: 67% ответов" in text and "Ошибок: 0" in text
+    assert "Кнопки следующего шага: показано 1, нажато 0 (0%)" in text
     assert "подарок" not in text and "Иван" not in text
 
 

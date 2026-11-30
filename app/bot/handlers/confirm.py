@@ -15,7 +15,7 @@ from app import features
 from app.bot import freeze
 from app.bot.formatting import esc, format_web_answer
 from app.bot.keyboards import ConfirmCb
-from app.bot.sending import drop_keyboard, edit_or_ignore
+from app.bot.sending import drop_keyboard, edit_or_ignore, menu_state, refresh_menu
 from app.db.models import PendingAction, User
 from app.deps import Deps
 from app.errors import AssistantError
@@ -204,9 +204,9 @@ async def _freeze(
         )
     raw_until = action.payload.get("until")
     until = dt.datetime.fromisoformat(raw_until) if raw_until else None
-    menu_before = freeze.menu_keys(user)
+    menu_before = menu_state(user)
     outcome = await freezing.apply(session, user, freeze=keys, until=until)
-    await freeze.refresh_menu(deps.bot, user, menu_before)
+    await refresh_menu(deps.bot, user, menu_before)
     term = freeze.until_label(until, user)
     also = (
         f" Вместе с этим остановлено: {freeze.names(outcome.stopped)}." if outcome.stopped else ""

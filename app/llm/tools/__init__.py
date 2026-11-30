@@ -23,6 +23,7 @@ from . import (  # noqa: F401  isort: skip
     planning,
     alarms,
     settings,
+    menu,
     web,
     news,
     feedback,

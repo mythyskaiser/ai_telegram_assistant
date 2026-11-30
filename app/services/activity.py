@@ -15,14 +15,18 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import features
+from app import features, menu
 from app.db.models import Activity, ErrorLog, LlmCall, User
 
 MESSAGE_KINDS = ("text", "voice", "photo", "file")
 
 
 def classify(update: Update) -> tuple[str, str] | None:
-    """Вид действия и его название: («command», «today»), («voice», «»), («button», «ls»)."""
+    """Вид действия и его название: («command», «today»), («voice», «»), («button», «ls»).
+
+    Нажатие стандартной кнопки нижнего меню — это («menu», «shopping»), а не текст: человек
+    открыл экран, а не написал сообщение.
+    """
     if update.callback_query is not None:
         prefix = (update.callback_query.data or "").split(":", 1)[0]
         return "button", prefix[:64]
@@ -37,6 +41,8 @@ def classify(update: Update) -> tuple[str, str] | None:
         return "photo", ""
     if message.document:
         return "file", ""
+    if message.text in menu.BY_LABEL:
+        return "menu", menu.BY_LABEL[message.text].key
     if message.text:
         return "text", ""
     return None
@@ -51,6 +57,7 @@ def describe(update: Update) -> str:
     titles = {
         "command": f"команда /{name}",
         "button": f"кнопка «{name}»",
+        "menu": f"кнопка меню «{name}»",
         "voice": "голосовое сообщение",
         "photo": "фото",
         "file": "документ",
@@ -116,6 +123,8 @@ class Summary:
     cached_tokens: int
     replies_without_tools: int
     errors: int
+    hints_shown: int = 0  # кнопок следующего шага показано под ответами
+    hints_clicked: int = 0
 
 
 async def summary(session: AsyncSession, today: dt.date, now: dt.datetime) -> Summary:
@@ -139,7 +148,10 @@ async def summary(session: AsyncSession, today: dt.date, now: dt.datetime) -> Su
     ).all()
     by_kind: Counter[str] = Counter()
     by_feature: Counter[str] = Counter()
+    hints: Counter[str] = Counter()
     for row in rows:
+        if row.kind in ("hint", "hint_click"):
+            hints[row.kind] += row.count
         if row.kind in MESSAGE_KINDS:
             by_kind[row.kind] += row.count
         owner = None
@@ -147,6 +159,11 @@ async def summary(session: AsyncSession, today: dt.date, now: dt.datetime) -> Su
             owner = features.owner_of(row.name)
         elif row.kind == "command":
             owner = features.stats_owner_of_command(row.name)
+        elif row.kind == "menu":
+            # Кнопка меню открывает тот же экран, что и команда: «Сегодня» — это /today.
+            button = menu.BY_KEY.get(row.name)
+            owner = features.BY_KEY.get(button.feature or "") if button else None
+            owner = owner or features.stats_owner_of_command(row.name)
         if owner is not None:
             by_feature[owner.key] += row.count
 
@@ -185,4 +202,6 @@ async def summary(session: AsyncSession, today: dt.date, now: dt.datetime) -> Su
         cached_tokens=sum(c.cached_tokens for c in calls),
         replies_without_tools=sum(1 for c in calls if c.step == 1 and not c.tools),
         errors=errors,
+        hints_shown=hints["hint"],
+        hints_clicked=hints["hint_click"],
     )

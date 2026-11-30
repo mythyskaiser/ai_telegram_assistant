@@ -291,6 +291,24 @@ class FakeLLM:
             message = SimpleNamespace(content=step, tool_calls=None)
         return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=self.usage)
 
+    def said(self, request_index: int = -1) -> Any:
+        """Реплика пользователя, на которую модель отвечает в указанном запросе.
+
+        Последним в запросе стоит сообщение «Контекст», поэтому реплика — перед ним.
+        """
+        messages = self.requests[request_index]["messages"]
+        return next(m for m in reversed(messages) if m["role"] == "user")
+
+    def context(self, request_index: int = -1) -> str:
+        """Сообщение «Контекст» из указанного запроса: время, настройки и факты о человеке."""
+        system = [m for m in self.requests[request_index]["messages"] if m["role"] == "system"]
+        assert len(system) == 2, "в запросе должны быть правила и контекст"
+        return system[1]["content"]
+
+    def rules(self, request_index: int = -1) -> str:
+        """Неизменные правила — первое сообщение запроса."""
+        return self.requests[request_index]["messages"][0]["content"]
+
     def tool_results(self, request_index: int = -1) -> list[dict[str, Any]]:
         """Результаты инструментов, которые модель увидела в указанном запросе."""
         return [

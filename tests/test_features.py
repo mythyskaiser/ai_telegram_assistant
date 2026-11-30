@@ -11,7 +11,7 @@ from sqlalchemy import select
 from app import features
 from app.db.models import LlmCall, User
 from app.deps import Deps
-from app.llm.prompts import build_system_prompt
+from app.llm.prompts import SYSTEM_RULES, build_context
 from app.llm.tools import registry
 from app.llm.usage import Usage, read_usage, total_cost
 from app.timeutils import get_tz
@@ -163,24 +163,42 @@ def test_usage_is_read_even_when_the_provider_says_little() -> None:
 # --- системный промпт ---
 
 
-def test_prompt_starts_the_same_for_everyone_and_changes_only_at_the_end() -> None:
-    """Одинаковое начало запроса провайдер берёт из кеша, поэтому всё изменяемое — в конце."""
-    ivan = build_system_prompt(
+def test_rules_are_the_same_for_everyone_and_context_is_separate() -> None:
+    """Правила неизменны, поэтому провайдер берёт их из кеша; всё личное — в контексте."""
+    ivan = build_context(
         User(id=1, first_name="Иван", timezone="Asia/Tokyo"),
         dt.datetime(2026, 11, 29, 10, 7, tzinfo=get_tz("Asia/Tokyo")),
         None,
         google_configured=True,
     )
-    masha = build_system_prompt(
+    masha = build_context(
         User(id=2, first_name="Маша", timezone="Europe/Moscow", city="Москва"),
         dt.datetime(2026, 12, 1, 23, 59, tzinfo=get_tz("Europe/Moscow")),
         None,
         google_configured=False,
     )
-    static, _, context = ivan.partition("\n# Контекст\n")
-    assert masha.startswith(static + "\n# Контекст\n")
-    assert len(static) > 0.9 * len(ivan)
-    # Время, имя и остальное личное — только после правил.
+    assert ivan.startswith("# Контекст\n") and masha.startswith("# Контекст\n")
+    assert "# Что ты знаешь о пользователе" in ivan
+    # Время, имя и остальное личное есть только в контексте — в правилах их нет.
     for personal in ("Иван", "Asia/Tokyo", "10:07", "29 ноября"):
-        assert personal in context and personal not in static
-    assert "# Что ты знаешь о пользователе" in context
+        assert personal in ivan and personal not in SYSTEM_RULES
+    assert "Маша" in masha and "Москва" in masha and "Иван" not in masha
+    # Правила не содержат подстановок, которые могли бы меняться от запроса к запросу.
+    assert "{" not in SYSTEM_RULES and len(SYSTEM_RULES) > 10 * len(ivan)
+
+
+async def test_request_keeps_rules_first_and_context_right_after_the_question(
+    deps: Deps, tg: UpdateFactory, llm: FakeLLM, user: User
+) -> None:
+    llm.say("Привет!")
+    await tg.text("привет")
+    llm.say("Всё хорошо.")
+    await tg.text("как дела?")
+    first, second = (request["messages"] for request in llm.requests)
+    # Сразу за правилами идёт диалог, а не контекст: иначе смена минуты сбрасывала бы кеш.
+    assert [m["role"] for m in first] == ["system", "user", "system"]
+    assert [m["role"] for m in second] == ["system", "user", "assistant", "user", "system"]
+    assert first[0]["content"] == second[0]["content"] == SYSTEM_RULES
+    assert second[-1]["content"].startswith("# Контекст\n") and second[-2]["content"] == "как дела?"
+    # В истории контекст не хранится: он собирается заново для каждого запроса.
+    assert all("# Контекст" not in (m.get("content") or "") for m in second[1:3])

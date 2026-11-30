@@ -381,7 +381,7 @@ async def test_channels_are_added_by_words(
     # Каналы видны модели в контексте: она знает, что сводку уже можно делать.
     llm.call(("add_news_channels", {"channels": ["ru2ch"]})).say("Этот канал уже есть.")
     await tg.text("добавь ещё @ru2ch")
-    system = llm.requests[-1]["messages"][0]["content"]
+    system = llm.context()
     assert "Каналы для новостей: «Ньюсач/Двач» (@ru2ch), «Топор Live» (@toporlive)" in system
     assert llm.tool_results()[-1]["already_added"] == [
         {"username": "@ru2ch", "title": "Ньюсач/Двач"}
@@ -811,12 +811,12 @@ async def test_forwarded_post_tells_the_assistant_which_channel_it_is(
 ) -> None:
     llm.say("Это пост из канала Pavel Durov. Добавить канал в новости?")
     await tg.text("Telegram обновился", forwarded_from=("durov", "Pavel Durov"))
-    content = llm.requests[-1]["messages"][-1]["content"]
+    content = llm.said()["content"]
     assert content == "[Пост переслан из канала «Pavel Durov» (@durov)]\nTelegram обновился"
 
     llm.say("У этого канала нет открытого имени.")
     await tg.text("Секрет", forwarded_from=(None, "Закрытый клуб"))
-    assert "(закрытый канал без @имени)" in llm.requests[-1]["messages"][-1]["content"]
+    assert "(закрытый канал без @имени)" in llm.said()["content"]
 
 
 async def test_digest_never_starts_right_after_adding_channels(

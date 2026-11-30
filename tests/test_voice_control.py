@@ -126,7 +126,7 @@ async def test_yes_is_not_a_confirmation_when_the_question_is_not_the_last_thing
     llm.say("Перенёс")
     await tg.text("да")
     assert event_id in google.events["work@group"]
-    assert llm.requests[-1]["messages"][-1] == {"role": "user", "content": "да"}
+    assert llm.said() == {"role": "user", "content": "да"}
 
     # «Да» без какого-либо вопроса и чужое «да» тоже ничего не подтверждают.
     llm.say("О чём речь?")
@@ -261,7 +261,7 @@ async def test_conversation_can_be_forgotten_by_request(
     assert await stored_messages(deps) == []
     llm.say("О чём?")
     await tg.text("так что там с отпуском?")
-    assert [m["role"] for m in llm.requests[-1]["messages"]] == ["system", "user"]
+    assert [m["role"] for m in llm.requests[-1]["messages"]] == ["system", "user", "system"]
 
 
 # --- привычки: напоминание и отметка за другой день ---

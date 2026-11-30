@@ -12,8 +12,9 @@ import logging
 from aiogram.types import InlineKeyboardMarkup
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import features
+from app import features, menu
 from app.bot import formatting as fmt
+from app.bot import weekly
 from app.bot.keyboards import (
     alarms_keyboard,
     contacts_keyboard,
@@ -22,6 +23,7 @@ from app.bot.keyboards import (
     facts_keyboard,
     habits_keyboard,
     list_keyboard,
+    menu_keyboard,
     news_keyboard,
     settings_keyboard,
     subscriptions_keyboard,
@@ -272,8 +274,11 @@ async def evening_summary(session: AsyncSession, user: User) -> Screen:
     parts = [f"🌙 <b>Итоги дня — {fmt.esc(fmt_date(today))}</b>"]
     on = features.active_keys(user, utcnow())
 
+    # Вместе с делами, которые человек отметил и уже убрал из списка: они тоже сделаны сегодня.
     todos = (
-        await lists.get_items(session, user.id, "todo", include_done=True) if "todo" in on else []
+        await lists.get_items(session, user.id, "todo", include_done=True, include_hidden=True)
+        if "todo" in on
+        else []
     )
     done_today = [
         t for t in todos if t.is_done and t.done_at and t.done_at.astimezone(tz).date() == today
@@ -441,6 +446,7 @@ async def settings_view(
         f"сейчас {fmt_time(now)}\n"
         f"🌅 Утреннее сообщение: {morning_line}\n"
         f"🌙 Вечерние итоги: {evening_line}\n"
+        f"📊 Итоги недели: {weekly.SCHEDULE_TEXT if user.weekly_enabled else 'выключены'}\n"
         f"🔔 Напоминания о событиях: {lead_line}\n"
         f"📬 Уведомления о важных письмах: "
         f"{'включены' if user.mail_alerts_enabled else 'выключены'}\n"
@@ -450,3 +456,38 @@ async def settings_view(
         f"🔗 Google: {google_line}"
     )
     return text, settings_keyboard(user, google_connected=account is not None)
+
+
+# --- меню кнопок ---
+
+MENU_HINT = (
+    "<i>Нажми на кнопку ниже, чтобы добавить её в меню или убрать. Размер кнопок зависит от "
+    "того, сколько их в ряду: одна — крупные, три — мелкие. Можно и словами: «оставь только "
+    "Сегодня, Почту и Покупки», «сделай кнопки крупнее», «сделай кнопку „Курс доллара“».</i>"
+)
+
+
+def menu_view(user: User) -> Screen:
+    """Экран настройки нижнего меню: что в нём сейчас и чем его можно дополнить."""
+    layout = menu.layout_of(user)
+    rows = menu.rows(user, utcnow())
+    lines = ["⌨️ <b>Кнопки меню</b>", ""]
+    if rows:
+        lines.append(f"Сейчас в ряду: {layout.columns}")
+        lines += [" · ".join(fmt.esc(label) for label in row) for row in rows]
+    else:
+        lines.append("Сейчас кнопок нет — выбери нужные ниже.")
+    active = features.active_keys(user, utcnow())
+    frozen = [
+        menu.BY_KEY[key].title
+        for key in layout.keys
+        if menu.BY_KEY[key].feature is not None and menu.BY_KEY[key].feature not in active
+    ]
+    if frozen:
+        hidden = ", ".join(fmt.esc(title) for title in frozen)
+        lines += ["", f"❄️ Не показаны, пока их функции заморожены: {hidden} — /features"]
+    if layout.phrases:
+        own = ", ".join(f"«{fmt.esc(phrase)}»" for phrase in layout.phrases)
+        lines += ["", f"Свои кнопки ({len(layout.phrases)} из {menu.MAX_PHRASES}): {own}"]
+    lines += ["", MENU_HINT]
+    return "\n".join(lines), menu_keyboard(user)
