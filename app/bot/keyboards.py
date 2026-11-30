@@ -130,6 +130,13 @@ class NextCb(CallbackData, prefix="nx"):
     ref: str = ""
 
 
+class NagCb(CallbackData, prefix="ng"):
+    """Ответ на настойчивое напоминание."""
+
+    action: str  # done — сделано; later — ещё нет, напомни позже; skip — пропустить
+    reminder_id: int
+
+
 class FoodCb(CallbackData, prefix="fd"):
     # portion — записать часть блюда (ref — отложенный вопрос, value — проценты);
     # drop — убрать запись дневника (value — её id).
@@ -163,6 +170,7 @@ CALLBACK_FEATURES: dict[str, str] = {
     "nw": "news",
     "mc": "contacts",
     "fd": "calories",
+    "ng": "alarms",
 }
 
 
@@ -652,3 +660,18 @@ def food_keyboard(entries: Sequence[FoodEntry]) -> InlineKeyboardMarkup | None:
             for entry in entries[:MAX_LIST_BUTTONS]
         ]
     )
+
+
+def nag_keyboard(reminder_id: int, *, asking: bool) -> InlineKeyboardMarkup:
+    """Кнопки под настойчивым напоминанием; «Ещё нет» появляется, когда бот переспрашивает."""
+
+    def button(text: str, action: str) -> InlineKeyboardButton:
+        return InlineKeyboardButton(
+            text=text, callback_data=NagCb(action=action, reminder_id=reminder_id).pack()
+        )
+
+    row = [button("✅ Сделано", "done")]
+    if asking:
+        row.append(button("⏳ Ещё нет", "later"))
+    row.append(button("Пропустить", "skip"))
+    return InlineKeyboardMarkup(inline_keyboard=[row])

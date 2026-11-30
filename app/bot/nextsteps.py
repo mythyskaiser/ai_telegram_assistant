@@ -28,6 +28,8 @@ from app.timeutils import utcnow
 MAX_BUTTONS = 3
 ACTION_KIND = "next_event"
 FOOD_ACTION = "next_food"
+# Текст будильника без дела: его незачем делать настойчивым.
+PLAIN_ALARM = "Будильник"
 REMIND_BEFORE = dt.timedelta(hours=1)
 # Сколько открытых дел должно накопиться, чтобы предложить разложить их по времени.
 PLAN_FROM_TODOS = 3
@@ -128,7 +130,21 @@ async def suggest(deps: Deps, session: AsyncSession, user: User, reply: AgentRep
             steps.append(_screen("todo", "✅ Список дел"))
     if names & {"add_to_shopping_list", "mark_shopping_done"}:
         steps.append(_screen("shopping", "🛒 Список покупок"))
-    if "set_alarm" in names:
+    alarms = [
+        call.result["alarm"]
+        for call in calls
+        if call.name == "set_alarm" and "alarm" in call.result
+    ]
+    if len(alarms) == 1 and not alarms[0].get("persistent") and alarms[0]["text"] != PLAIN_ALARM:
+        # Напоминание о деле можно сделать настойчивым одним нажатием; будильнику это ни к чему.
+        steps.append(
+            Step(
+                "make_persistent",
+                "🔁 Сделать настойчивым",
+                NextCb(action="nag", ref=str(alarms[0]["id"])).pack(),
+            )
+        )
+    if alarms:
         steps.append(_screen("alarms", "⏰ Все будильники"))
     if names & {"start_habit_tracking", "mark_habit_done"}:
         steps.append(_screen("habits", "🔥 Привычки"))

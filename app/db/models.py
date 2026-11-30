@@ -75,6 +75,10 @@ class User(Base):
     calorie_goal: Mapped[int | None] = mapped_column()
     body_profile: Mapped[dict[str, Any] | None] = mapped_column(JSON)
 
+    # Свои интервалы настойчивых напоминаний: {"pre": [60, 10], "every": 10, "give_up": 90}.
+    # None — обычные: за 2 часа, за 30 и за 5 минут, потом каждые 15 минут в течение 2 часов.
+    nag_defaults: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+
     # Итоги недели по воскресеньям: человек включает их сам, бот один раз предлагает.
     weekly_enabled: Mapped[bool] = mapped_column(default=False, server_default=text("0"))
     weekly_offered: Mapped[bool] = mapped_column(default=False, server_default=text("0"))
@@ -221,8 +225,30 @@ class Reminder(Base):
     # Защита от повторной отправки напоминания об одном и том же событии.
     dedupe_key: Mapped[str | None] = mapped_column(String(255), unique=True)
     meta: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    # Настойчивое напоминание не отстаёт, пока человек не отметит его: предупреждает заранее,
+    # в срок говорит «пора» и потом переспрашивает. Для него `due_at` — сам срок, а `fire_at`
+    # — момент следующего сообщения; интервалы и номер последнего сообщения лежат в `meta`.
+    # Значение по умолчанию задано строкой: функцию text() здесь заслоняет поле `text`.
+    persistent: Mapped[bool] = mapped_column(default=False, server_default="0")
+    due_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
     created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
     sent_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
+
+
+class ReminderOutcome(Base):
+    """Чем закончилось настойчивое напоминание: сделано, пропущено или отложено насовсем."""
+
+    __tablename__ = "reminder_outcomes"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    reminder_id: Mapped[int] = mapped_column()
+    text: Mapped[str] = mapped_column(Text)
+    due_at: Mapped[dt.datetime] = mapped_column(UTCDateTime)
+    outcome: Mapped[str] = mapped_column(String(16))  # done | missed | skipped
+    closed_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
 
 
 class Note(Base):

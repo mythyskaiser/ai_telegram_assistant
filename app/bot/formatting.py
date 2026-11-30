@@ -22,7 +22,7 @@ from app.llm.websearch import WebAnswer
 from app.services.dates import Upcoming
 from app.services.habits import HabitState
 from app.services.lists import Item, ListKind
-from app.services.reminders import REPEAT_LABELS
+from app.services.reminders import REPEAT_LABELS, when
 from app.services.web import REPEAT_LABELS as WEB_REPEAT_LABELS
 from app.timeutils import (
     MONTHS_GEN,
@@ -189,9 +189,11 @@ def format_list(kind: ListKind, items: Sequence[Item], today: dt.date) -> str:
 
 def alarm_line(alarm: Reminder, tz: ZoneInfo, now: dt.datetime) -> str:
     """Простой текст: «завтра в 07:00 — Подъём (каждый день)»."""
-    line = f"{fmt_datetime_relative(alarm.fire_at.astimezone(tz), now)} — {alarm.text}"
+    line = f"{fmt_datetime_relative(when(alarm).astimezone(tz), now)} — {alarm.text}"
     if alarm.repeat != "none":
         line += f" ({REPEAT_LABELS.get(alarm.repeat, alarm.repeat)})"
+    if alarm.persistent:
+        line += " 🔁"  # настойчивое: переспрашивает, пока не отметишь
     return line
 
 

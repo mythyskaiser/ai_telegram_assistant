@@ -64,6 +64,17 @@ async def load(
     return []
 
 
+async def last_message_at(session: AsyncSession, user_id: int) -> dt.datetime | None:
+    """Когда в диалоге появилось последнее сообщение — человека, ассистента или бота."""
+    stmt = (
+        select(ChatMessage.created_at)
+        .where(ChatMessage.user_id == user_id)
+        .order_by(ChatMessage.id.desc())
+        .limit(1)
+    )
+    return await session.scalar(stmt)
+
+
 def to_plain(text: str) -> str:
     """Убирает HTML-разметку Telegram: в историю для модели идёт простой текст."""
     return html.unescape(_TAG_RE.sub("", text)).strip()

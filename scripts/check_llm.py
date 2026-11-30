@@ -40,6 +40,7 @@ from app.db.models import (
     MailContact,
     NewsChannel,
     PendingAction,
+    Reminder,
     User,
     WebSubscription,
 )
@@ -607,6 +608,63 @@ async def thaw_everything(world: World) -> str | None:
     return None
 
 
+# --- настойчивые напоминания ---
+
+
+async def _reminders(world: World) -> list[Reminder]:
+    async with world.db.session() as session:
+        stmt = select(Reminder).where(Reminder.user_id == USER_ID).order_by(Reminder.id)
+        return list((await session.scalars(stmt)).all())
+
+
+async def check_urgent_reminder(world: World) -> str | None:
+    found = [
+        a for a in await _reminders(world) if "отчёт" in a.text.lower() or "отчет" in a.text.lower()
+    ]
+    if len(found) != 1:
+        return f"напоминаний про отчёт: {len(found)}"
+    alarm = found[0]
+    if not alarm.persistent or alarm.due_at is None:
+        return "напоминание не настойчивое, хотя просили «срочно»"
+    due = alarm.due_at.astimezone(TZ)
+    expected = world.local_now().date() + dt.timedelta(days=1)
+    if (due.date(), due.hour, due.minute) != (expected, 18, 0):
+        return f"срок {due:%Y-%m-%d %H:%M}, а не завтра в 18:00"
+    return None if alarm.repeat == "none" else f"повтор: {alarm.repeat}"
+
+
+async def check_daily_reminder(world: World) -> str | None:
+    found = [a for a in await _reminders(world) if "лекарств" in a.text.lower()]
+    if len(found) != 1:
+        return f"напоминаний про лекарство: {len(found)}"
+    alarm = found[0]
+    if not alarm.persistent:
+        return "напоминание не настойчивое, хотя просили «пока не отмечу»"
+    if alarm.repeat != "daily":
+        return f"повтор: {alarm.repeat}"
+    due = (alarm.due_at or alarm.fire_at).astimezone(TZ)
+    return None if (due.hour, due.minute) == (12, 0) else f"время {due:%H:%M}"
+
+
+async def check_plain_reminder_is_not_persistent(world: World) -> str | None:
+    found = [a for a in await _reminders(world) if "мам" in a.text.lower()]
+    if len(found) != 1:
+        return f"напоминаний про маму: {len(found)}"
+    return "обычное напоминание стало настойчивым" if found[0].persistent else None
+
+
+async def check_custom_intervals(world: World) -> str | None:
+    found = [a for a in await _reminders(world) if "билет" in a.text.lower()]
+    if len(found) != 1:
+        return f"напоминаний про билеты: {len(found)}"
+    meta = found[0].meta or {}
+    if not found[0].persistent:
+        return "напоминание не настойчивое"
+    if sorted(meta.get("pre", [])) != [10, 60]:
+        return f"предупреждения заранее: {meta.get('pre')}"
+    return None if meta.get("every") == 10 else f"переспрашивать каждые {meta.get('every')}"
+
+
 # --- калории и вес ---
 
 
@@ -888,6 +946,33 @@ SCENARIOS = [
         "Убери календарь, он мне не нужен",
         {"update_settings"},
         check_calendar_freeze_needs_a_button,
+        fresh=True,
+    ),
+    # --- настойчивые напоминания ---
+    Scenario(
+        "Срочно напомни завтра в 18:00 сдать отчёт",
+        {"set_alarm"},
+        check_urgent_reminder,
+        fresh=True,
+    ),
+    Scenario(
+        "Каждый день в 12:00 напоминай выпить лекарство, пока не отмечу",
+        {"set_alarm"},
+        check_daily_reminder,
+        fresh=True,
+    ),
+    # Без слов «срочно» и «настойчиво» напоминание остаётся обычным.
+    Scenario(
+        "Напомни завтра в 15:00 позвонить маме",
+        {"set_alarm"},
+        check_plain_reminder_is_not_persistent,
+        fresh=True,
+    ),
+    Scenario(
+        "Настойчиво напомни послезавтра в 10:00 купить билеты: предупреди за час и за 10 минут, "
+        "потом переспрашивай каждые 10 минут",
+        {"set_alarm"},
+        check_custom_intervals,
         fresh=True,
     ),
     # --- калории и вес ---

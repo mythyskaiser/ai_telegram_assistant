@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import features
 from app.bot import formatting as fmt
-from app.bot import views, weekly
+from app.bot import nag, views, weekly
 from app.bot.keyboards import (
     fired_alarm_keyboard,
     habit_reminder_keyboard,
@@ -35,7 +35,17 @@ from app.deps import Deps
 from app.errors import AssistantError, GoogleApiError
 from app.google.gmail import MAX_EMAILS
 from app.google.oauth import STATE_TTL
-from app.services import actions, activity, contacts, habits, history, lists, reminders, web
+from app.services import (
+    actions,
+    activity,
+    contacts,
+    habits,
+    history,
+    lists,
+    nagging,
+    reminders,
+    web,
+)
 from app.services.users import in_quiet_hours, now_for, tz_of
 from app.timeutils import UTC, fmt_datetime_relative, fmt_time, parse_hhmm, utcnow
 
@@ -107,7 +117,22 @@ async def fire_due_reminders(deps: Deps) -> int:
             if not features.is_on(user, needed, now):
                 # Функция заморожена: напоминание считается пропущенным и не приходит
                 # задним числом, когда её включат. Повторяющееся переходит на следующий раз.
-                reminders.mark_fired(reminder, tz_of(user), now)
+                if reminder.persistent:
+                    nagging.close(session, reminder, user, tz_of(user), now, None)
+                else:
+                    reminders.mark_fired(reminder, tz_of(user), now)
+                await session.commit()
+                continue
+            if reminder.persistent:
+                # Настойчивое напоминание живёт своим расписанием: предупреждения, «пора»,
+                # повторные вопросы — и само решает, когда оно закончится.
+                try:
+                    sent += await nag.step(deps, session, user, reminder, now)
+                except TelegramForbiddenError:
+                    log.info("пользователь %s заблокировал бота, напоминание снято", user.id)
+                    reminder.status = "cancelled"
+                except TelegramAPIError as exc:
+                    log.warning("не удалось отправить напоминание %s: %s", reminder.id, exc)
                 await session.commit()
                 continue
             try:

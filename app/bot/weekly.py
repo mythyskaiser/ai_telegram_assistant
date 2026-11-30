@@ -30,7 +30,7 @@ from app.db.models import (
 from app.deps import Deps
 from app.errors import AssistantError
 from app.google.calendar import CalendarEvent
-from app.services import dates, habits, nutrition
+from app.services import dates, habits, nagging, nutrition
 from app.services.activity import MESSAGE_KINDS
 from app.services.users import now_for, tz_of
 from app.timeutils import MONTHS_GEN, WEEKDAYS, WEEKDAYS_SHORT, day_bounds, fmt_time, utcnow
@@ -159,6 +159,30 @@ def _calendar_section(events: list[CalendarEvent]) -> str | None:
     ]
     if per_day[busiest] > 1 and len(per_day) > 1:
         lines.append(f"Самый плотный день — {WEEKDAYS[busiest.weekday()]} ({per_day[busiest]})")
+    return "\n".join(lines)
+
+
+async def _nag_section(
+    session: AsyncSession, user: User, start: dt.datetime, end: dt.datetime
+) -> str | None:
+    """Чем закончились настойчивые напоминания: «Лекарство — 6 из 7, пропущено: ср»."""
+    tz = tz_of(user)
+    by_text: dict[str, list[tuple[dt.datetime, str]]] = {}
+    for row in await nagging.outcomes(session, user.id, start, end):
+        by_text.setdefault(row.text, []).append((row.due_at.astimezone(tz), row.outcome))
+    if not by_text:
+        return None
+    lines = ["🔁 <b>Настойчивые напоминания</b>"]
+    for text, results in by_text.items():
+        done = sum(1 for _, outcome in results if outcome == "done")
+        missed = [WEEKDAYS_SHORT[due.weekday()] for due, outcome in results if outcome != "done"]
+        if len(results) == 1:
+            verdict = "сделано" if done else "пропущено"
+        else:
+            verdict = f"{done} из {len(results)}"
+            if missed:
+                verdict += f", пропущено: {', '.join(missed)}"
+        lines.append(f"• {fmt.esc(text)} — {verdict}")
     return "\n".join(lines)
 
 
@@ -337,6 +361,10 @@ async def summary(
         if calendar:
             sections.append(calendar)
         upcoming_events = await _events(deps, session, user, end, end + dt.timedelta(days=DAYS))
+    if "alarms" in on:
+        nagged = await _nag_section(session, user, start, end)
+        if nagged:
+            sections.append(nagged)
     if "calories" in on:
         eaten = food.period_section(await nutrition.period_stats(session, user, first, last))
         if eaten:

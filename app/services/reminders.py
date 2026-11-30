@@ -50,6 +50,15 @@ def next_occurrence(
             return candidate
 
 
+def when(reminder: Reminder) -> dt.datetime:
+    """На какое время назначено напоминание.
+
+    У настойчивого `fire_at` — это момент следующего сообщения (предупреждения, повтора),
+    а сам срок хранится отдельно.
+    """
+    return reminder.due_at or reminder.fire_at
+
+
 async def create_alarm(
     session: AsyncSession,
     user_id: int,
@@ -76,7 +85,7 @@ async def list_alarms(session: AsyncSession, user_id: int) -> list[Reminder]:
         .where(Reminder.user_id == user_id, Reminder.kind == "alarm", Reminder.status == "pending")
         .order_by(Reminder.fire_at)
     )
-    return list((await session.scalars(stmt)).all())
+    return sorted((await session.scalars(stmt)).all(), key=when)
 
 
 async def get_owned(session: AsyncSession, user_id: int, reminder_id: int) -> Reminder | None:

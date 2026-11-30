@@ -886,4 +886,4 @@ def test_tool_count_and_schema_size() -> None:
     assert len(schemas) == 45
     # Список открывает инструмент чтения: с изменяющим в начале модель делала лишние вызовы.
     assert schemas[0]["function"]["name"] == "get_calendar_events"
-    assert len(json.dumps(schemas, ensure_ascii=False)) < 36_000
+    assert len(json.dumps(schemas, ensure_ascii=False)) < 38_000

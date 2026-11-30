@@ -10,7 +10,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardMarkup, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.bot import food
+from app.bot import food, nag
 from app.bot.formatting import esc
 from app.bot.handlers.chat import process_text
 from app.bot.keyboards import NextCb
@@ -20,15 +20,15 @@ from app.bot.sending import send_html
 from app.db.models import User
 from app.deps import Deps
 from app.errors import AssistantError
-from app.services import actions, activity, history, nutrition, reminders
+from app.services import actions, activity, history, nagging, nutrition, reminders
 from app.services.users import now_for, tz_of
-from app.timeutils import fmt_datetime_relative
+from app.timeutils import fmt_datetime_relative, utcnow
 
 router = Router(name="nextsteps")
 
 OUTDATED = "Кнопка устарела. Попроси меня об этом словами."
 # Кнопки, привязанные к одному действию: в статистике они считаются по виду, без ссылки.
-ONE_TIME = ("remind", "undo", "food_undo", "food_fix")
+ONE_TIME = ("remind", "undo", "food_undo", "food_fix", "nag")
 # По этому началу видно, что бот ждёт правку записи дневника калорий.
 FIX_PROMPT = "✏️ Напиши, что исправить"
 
@@ -69,6 +69,8 @@ async def on_next_step(
         await _remind(query, ref, session, user)
     elif action == "undo":
         await _undo(query, ref, deps, session, user)
+    elif action == "nag":
+        await _make_persistent(query, ref, session, user)
     elif action == "food_undo":
         await _food_undo(query, ref, deps, session, user)
     elif action == "food_fix":
@@ -212,6 +214,50 @@ async def _food_fix(query: CallbackQuery, ref: str, session: AsyncSession, user:
                 "content": f"(Пользователь нажал кнопку «Исправить» под записью дневника "
                 f"калорий: {_entries_text(entries)}. Следующим сообщением он напишет, что "
                 "исправить, — внеси правку через edit_food_entry.)",
+            }
+        ],
+    )
+
+
+async def _make_persistent(
+    query: CallbackQuery, ref: str, session: AsyncSession, user: User
+) -> None:
+    """Делает только что поставленное напоминание настойчивым."""
+    reminder = await reminders.get_owned(session, user.id, int(ref)) if ref.isdigit() else None
+    now = utcnow()
+    if (
+        reminder is None
+        or reminder.kind != "alarm"
+        or reminder.status != "pending"
+        or reminder.persistent
+        or reminder.fire_at <= now
+    ):
+        await _drop_pressed(query)
+        await query.answer(OUTDATED, show_alert=True)
+        return
+    plan = nagging.make_persistent(reminder, user, now)
+    await _drop_pressed(query)
+    await query.answer("Теперь не отстану, пока не отметишь")
+    tz = tz_of(user)
+    due = fmt_datetime_relative(reminders.when(reminder).astimezone(tz), now_for(user))
+    warnings = ", ".join(f"за {nag.span(m)}" for m in plan.pre)
+    lines = [f"🔁 Напоминание «{esc(reminder.text)}» ({due}) теперь настойчивое."]
+    if warnings and reminder.fire_at < reminders.when(reminder):
+        lines.append(f"Предупрежу заранее: {warnings} — если это время ещё не прошло.")
+    lines.append(
+        f"После срока буду переспрашивать каждые {nag.span(plan.every)}, пока не отметишь "
+        "«сделано»."
+    )
+    if isinstance(query.message, Message):
+        await query.message.answer("\n".join(lines))
+    await history.append(
+        session,
+        user.id,
+        [
+            {
+                "role": "assistant",
+                "content": f"(Пользователь нажал кнопку «Сделать настойчивым»: напоминание "
+                f"«{reminder.text}» (id {reminder.id}) теперь настойчивое.)",
             }
         ],
     )

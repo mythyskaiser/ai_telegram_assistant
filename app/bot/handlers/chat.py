@@ -17,6 +17,7 @@ from app.bot import nextsteps
 from app.bot.formatting import esc
 from app.bot.handlers.confirm import confirm_by_words
 from app.bot.handlers.feedback import forward_feedback
+from app.bot.handlers.nag import answer_by_words
 from app.bot.news import run_digest
 from app.bot.screens import send_screen
 from app.bot.sending import menu_state, refresh_menu, send_agent_reply, send_html
@@ -60,6 +61,9 @@ async def process_text(
     async with deps.user_locks[user.id]:
         # Короткое «да» или «нет» сразу после вопроса с кнопками — это ответ на него.
         if not attachments and await confirm_by_words(message, text, deps, session, user):
+            return
+        # «Сделал» или «ещё нет» сразу после настойчивого напоминания — ответ на него.
+        if not attachments and await answer_by_words(message, text, session, user):
             return
         menu_before = menu_state(user)
         try:

@@ -13,7 +13,7 @@ from aiogram.types import InlineKeyboardMarkup
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import features, menu
-from app.bot import food, weekly
+from app.bot import food, observations, weekly
 from app.bot import formatting as fmt
 from app.bot.keyboards import (
     alarms_keyboard,
@@ -153,10 +153,14 @@ async def day_overview(
         alarms = [
             a
             for a in await reminders.list_alarms(session, user.id)
-            if a.fire_at.astimezone(tz).date() == day
+            if reminders.when(a).astimezone(tz).date() == day
         ]
         if alarms:
-            lines = [f"• {fmt_time(a.fire_at.astimezone(tz))} — {fmt.esc(a.text)}" for a in alarms]
+            lines = [
+                f"• {fmt_time(reminders.when(a).astimezone(tz))} — {fmt.esc(a.text)}"
+                f"{' 🔁' if a.persistent else ''}"
+                for a in alarms
+            ]
             parts.append("⏰ <b>Будильники</b>\n" + "\n".join(lines))
 
     todos = _todos_block(await _open_todos(session, user), day) if "todo" in on else None
@@ -243,6 +247,9 @@ async def morning(deps: Deps, session: AsyncSession, user: User) -> str:
     connected = deps.google.configured and await deps.google.account(session, user.id)
     if connected and "mail" in on:
         parts.append(await mail_overview(deps, session, user, DIGEST_MAIL_LIMIT))
+    noticed = await observations.for_morning(deps, session, user)
+    if noticed:
+        parts.append(noticed)
     return "\n\n".join(parts)
 
 
@@ -312,6 +319,10 @@ async def tomorrow_plan(deps: Deps, session: AsyncSession, user: User) -> Screen
     """Планы на завтра и кнопка, которая раскладывает дела по свободным окнам."""
     tomorrow = now_for(user).date() + dt.timedelta(days=1)
     text = await day_overview(deps, session, user, tomorrow, heading="📋 Планы на завтра")
+    # Вечером ещё можно что-то поменять: поставить будильник, развести встречи.
+    noticed = await observations.for_evening(deps, session, user)
+    if noticed:
+        text += f"\n\n{noticed}"
     can_plan = (
         features.is_on(user, "plan")
         and bool(await _open_todos(session, user))
