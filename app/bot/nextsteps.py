@@ -27,6 +27,7 @@ from app.timeutils import utcnow
 # Больше трёх кнопок под ответом — уже меню, а не подсказка.
 MAX_BUTTONS = 3
 ACTION_KIND = "next_event"
+FOOD_ACTION = "next_food"
 REMIND_BEFORE = dt.timedelta(hours=1)
 # Сколько открытых дел должно накопиться, чтобы предложить разложить их по времени.
 PLAN_FROM_TODOS = 3
@@ -102,6 +103,22 @@ async def suggest(deps: Deps, session: AsyncSession, user: User, reply: AgentRep
                 )
             )
         steps.append(Step("undo_event", "↩️ Отменить", NextCb(action="undo", ref=action.id).pack()))
+    logged = [
+        entry
+        for call in calls
+        if call.name == "log_food"
+        for entry in call.result.get("logged", [])
+    ]
+    if logged:
+        # Оценка по фото грубая, поэтому убрать или поправить запись можно в одно нажатие.
+        pending = await actions.create(session, user.id, FOOD_ACTION, {"entries": logged})
+        steps += [
+            Step("food_undo", "🗑 Убрать", NextCb(action="food_undo", ref=pending.id).pack()),
+            Step("food_fix", "✏️ Исправить", NextCb(action="food_fix", ref=pending.id).pack()),
+            _screen("food", "🍽 За сегодня"),
+        ]
+    elif names & {"log_weight", "edit_food_entry", "set_calorie_goal"}:
+        steps.append(_screen("food", "🍽 Дневник"))
     if "add_todo" in names:
         if await _can_plan(deps, session, user, on):
             steps.append(

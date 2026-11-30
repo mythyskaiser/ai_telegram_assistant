@@ -17,7 +17,7 @@ from app.llm.tools import registry
 from app.services import lists, notes
 from app.services.users import now_for
 from app.timeutils import UTC, get_tz
-from tests.conftest import FakeLLM
+from tests.conftest import DEFAULT_TOOLS, FakeLLM
 from tests.fake_google import FakeGoogle
 
 TOKYO = get_tz("Asia/Tokyo")
@@ -80,7 +80,7 @@ async def test_tool_call_then_answer(deps: Deps, user: User, llm: FakeLLM) -> No
     assert first["model"] == "test-model"
     # Правила, реплика и контекст этого запроса.
     assert [m["role"] for m in first["messages"]] == ["system", "user", "system"]
-    assert {t["function"]["name"] for t in first["tools"]} == set(registry.names)
+    assert [t["function"]["name"] for t in first["tools"]] == DEFAULT_TOOLS
     # Во втором запросе модель видит свой вызов и результат инструмента.
     assert [m["role"] for m in second["messages"]] == [
         "system", "user", "system", "assistant", "tool",

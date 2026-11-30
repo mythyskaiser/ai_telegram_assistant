@@ -21,7 +21,7 @@ from app.services import dates, facts, habits, lists, users
 from app.services.users import now_for
 from app.timeutils import get_tz, utcnow
 from app.weather import WeatherService
-from tests.conftest import USER_ID, FakeLLM, FakeTelegram, UpdateFactory
+from tests.conftest import DEFAULT_TOOLS, USER_ID, FakeLLM, FakeTelegram, UpdateFactory
 from tests.fake_google import FakeGoogle
 from tests.fake_weather import FakeWeather
 
@@ -881,7 +881,8 @@ def test_tool_count_and_schema_size() -> None:
     """Каждый инструмент увеличивает запрос к модели — следим, чтобы набор не разрастался."""
     from app.llm.tools import registry
 
-    schemas = registry.schemas()
+    # Столько инструментов получает человек, который ничего не включал и не замораживал.
+    schemas = registry.schemas(DEFAULT_TOOLS)
     assert len(schemas) == 45
     # Список открывает инструмент чтения: с изменяющим в начале модель делала лишние вызовы.
     assert schemas[0]["function"]["name"] == "get_calendar_events"

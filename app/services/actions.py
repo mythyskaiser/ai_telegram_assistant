@@ -54,6 +54,13 @@ async def pop(
     return action
 
 
+async def drop_kind(session: AsyncSession, user_id: int, kind: str) -> None:
+    """Убирает все отложенные действия этого вида: вопрос решён другим способом."""
+    await session.execute(
+        delete(PendingAction).where(PendingAction.user_id == user_id, PendingAction.kind == kind)
+    )
+
+
 # Действия, которые подтверждаются кнопками «да / нет».
 CONFIRMABLE = ("delete_event", "day_plan", "web_search", "freeze")
 

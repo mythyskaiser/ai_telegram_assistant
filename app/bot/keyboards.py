@@ -18,7 +18,15 @@ from aiogram.types import (
 
 from app import features, menu
 from app.bot.formatting import alarm_line, habit_label, item_label
-from app.db.models import MailContact, NewsChannel, Reminder, User, UserFact, WebSubscription
+from app.db.models import (
+    FoodEntry,
+    MailContact,
+    NewsChannel,
+    Reminder,
+    User,
+    UserFact,
+    WebSubscription,
+)
 from app.services.dates import Upcoming
 from app.services.habits import HabitState
 from app.services.lists import Item, ListKind
@@ -122,6 +130,14 @@ class NextCb(CallbackData, prefix="nx"):
     ref: str = ""
 
 
+class FoodCb(CallbackData, prefix="fd"):
+    # portion — записать часть блюда (ref — отложенный вопрос, value — проценты);
+    # drop — убрать запись дневника (value — её id).
+    action: str
+    ref: str = ""
+    value: int = 0
+
+
 class WeeklyCb(CallbackData, prefix="wk"):
     action: str  # on — присылать итоги недели по воскресеньям, off — не нужно
 
@@ -146,6 +162,7 @@ CALLBACK_FEATURES: dict[str, str] = {
     "ws": "web",
     "nw": "news",
     "mc": "contacts",
+    "fd": "calories",
 }
 
 
@@ -597,5 +614,41 @@ def weekly_subscribe_keyboard() -> InlineKeyboardMarkup:
                     callback_data=WeeklyCb(action="on").pack(),
                 )
             ]
+        ]
+    )
+
+
+# Какую часть блюда записать: подпись кнопки и проценты.
+PORTIONS = (("Четверть", 25), ("Половину", 50), ("Всё", 100))
+
+
+def portion_keyboard(action_id: str) -> InlineKeyboardMarkup:
+    """Кнопки под вопросом «какую часть блюда записать»."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=label,
+                    callback_data=FoodCb(action="portion", ref=action_id, value=percent).pack(),
+                )
+                for label, percent in PORTIONS
+            ]
+        ]
+    )
+
+
+def food_keyboard(entries: Sequence[FoodEntry]) -> InlineKeyboardMarkup | None:
+    """Кнопка на каждую запись дневника за день: нажатие убирает запись."""
+    if not entries:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=_short(f"🗑 {entry.title} — {entry.kcal} ккал"),
+                    callback_data=FoodCb(action="drop", value=entry.id).pack(),
+                )
+            ]
+            for entry in entries[:MAX_LIST_BUTTONS]
         ]
     )

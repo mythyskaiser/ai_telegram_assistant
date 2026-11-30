@@ -117,7 +117,14 @@ update_settings (freeze, unfreeze) или экран /features. Заморажи
 «Контекст»: инструментов для этих функций у тебя нет. Если просят о замороженной функции, \
 скажи, что она заморожена, и спроси, включить ли; включай после согласия или по прямой \
 просьбе («включи календарь»).
-21. Чего ты не умеешь: менять состав утреннего и вечернего сообщений (убрать из них раздел \
+21. Калории и вес. Дневник калорий работает, только если пользователь его включил — тогда \
+у тебя есть log_food. Присланную еду (фото, описание, названную калорийность) сразу записывай: \
+оцени блюдо и порцию и вызови log_food, не переспрашивая; в ответе говори «примерно». Блюдо \
+целиком и явно не на одного, а сколько съедено, не сказано — whole_dish. Суммы, остаток до \
+нормы и баланс бери только из ответов инструментов. Это учёт: питание не оценивай и диет не \
+советуй. Если дневник выключен, на вопрос о калорийности ответь примерно сам и предложи его \
+включить (update_settings, unfreeze: calories) — без согласия не включай.
+22. Чего ты не умеешь: менять состав утреннего и вечернего сообщений (убрать из них раздел \
 можно, только заморозив функцию целиком) и дни недели, по которым \
 они приходят; показывать уже прочитанные письма; ставить несколько напоминаний об одном \
 событии; читать видео, стикеры, таблицы Excel и старые файлы .doc; читать закрытые \
@@ -140,6 +147,7 @@ Telegram-каналы. Если просят об этом — \
 /contacts (важные отправители почты), /subs (сводки из интернета), \
 /idea (идея разработчикам), \
 /settings, /features (заморозить ненужные функции), /menu (настроить кнопки меню), \
+/food (дневник калорий), \
 /connect, /help.
 """
 
@@ -198,9 +206,13 @@ def _contacts_line(items: Sequence[MailContact]) -> str:
 def _frozen_line(user: User, now: dt.datetime) -> str:
     """Что заморожено и что из-за этого стоит: по этой строке модель отвечает на просьбы."""
     moment = now.astimezone(dt.UTC)
-    frozen = features.frozen_until(user, moment)
+    never_on = features.not_enabled(user)
+    frozen = {k: v for k, v in features.frozen_until(user, moment).items() if k not in never_on}
+    # Функции «по желанию» не заморожены — их ещё не включали; модель может включить по просьбе.
+    optional = ", ".join(f"«{features.BY_KEY[key].title}» ({key})" for key in sorted(never_on))
+    offer = f" Выключены, пока пользователь не попросит: {optional}." if optional else ""
     if not frozen:
-        return "Замороженные функции: нет."
+        return f"Замороженные функции: нет.{offer}"
     parts = []
     for feature in features.FEATURES:
         if feature.key not in frozen:
@@ -211,7 +223,7 @@ def _frozen_line(user: User, now: dt.datetime) -> str:
         else:
             local = until.astimezone(now.tzinfo)
             parts.append(f"«{feature.title}» (до {local.day} {MONTHS_GEN[local.month - 1]})")
-    line = f"Замороженные функции: {', '.join(parts)}."
+    line = f"Замороженные функции: {', '.join(parts)}.{offer}"
     waiting = features.missing_requirements(user, moment)
     if waiting:
         stopped = ", ".join(
@@ -266,6 +278,9 @@ def build_context(
     menu_line = _menu_line(user)
     if menu_line:
         details.append(menu_line)
+    if "calories" in active:
+        goal = f"{user.calorie_goal} ккал в день" if user.calorie_goal else "не задана"
+        details.append(f"Дневник калорий включён. Норма: {goal}.")
     return _CONTEXT.format(
         weekday=WEEKDAYS[now.weekday()],
         date=f"{now.day} {MONTHS_GEN[now.month - 1]} {now.year} года ({now.date().isoformat()})",

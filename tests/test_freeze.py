@@ -26,7 +26,7 @@ from app.scheduler import jobs
 from app.services import contacts, facts, habits, lists, reminders
 from app.services.users import now_for
 from app.timeutils import MONTHS_GEN, utcnow
-from tests.conftest import USER_ID, FakeLLM, FakeTelegram, UpdateFactory
+from tests.conftest import DEFAULT_FEATURES, USER_ID, FakeLLM, FakeTelegram, UpdateFactory
 from tests.fake_google import FakeGoogle
 
 VITALY = "vitaly.ivanov@example.com"
@@ -52,14 +52,16 @@ async def stored_user(deps: Deps) -> User:
 
 
 async def frozen(deps: Deps) -> set[str]:
-    return features.frozen_keys(await stored_user(deps), utcnow())
+    """Что человек заморозил сам; функции «по желанию», которые он не включал, не в счёт."""
+    user = await stored_user(deps)
+    return features.frozen_keys(user, utcnow()) - features.not_enabled(user)
 
 
 async def set_frozen(deps: Deps, *keys: str) -> None:
     async with deps.db.session() as session:
         user = await session.get(User, USER_ID)
         assert user is not None
-        features.unfreeze(user, list(features.BY_KEY))
+        features.unfreeze(user, DEFAULT_FEATURES)
         features.freeze(user, keys)
         await session.commit()
 
@@ -85,7 +87,9 @@ async def test_features_screen_freezes_and_returns_a_feature(
     await tg.text("/features")
     screen = telegram.of("SendMessage")[-1]
     assert screen.text.startswith("🧩 <b>Функции</b>")
-    assert screen.text.count("🟢") == len(features.FEATURES) and "❄️ " not in screen.text
+    assert screen.text.count("🟢") == len(DEFAULT_FEATURES) and "❄️ " not in screen.text
+    # Дневник калорий не заморожен — его ещё не включали.
+    assert "⚪ 🍽 Калории и вес — выключено, включается нажатием" in screen.text
     labels = [b.text for b in buttons(screen)]
     assert labels[:2] == ["🟢 Календарь", "🟢 Почта"] and len(labels) == len(features.FEATURES)
 

@@ -13,8 +13,8 @@ from aiogram.types import InlineKeyboardMarkup
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import features, menu
+from app.bot import food, weekly
 from app.bot import formatting as fmt
-from app.bot import weekly
 from app.bot.keyboards import (
     alarms_keyboard,
     contacts_keyboard,
@@ -296,6 +296,10 @@ async def evening_summary(session: AsyncSession, user: User) -> Screen:
         done = sum(1 for s in states if s.done_today)
         lines = [fmt.esc(fmt.habit_label(s)) for s in states]
         parts.append(f"🔥 <b>Привычки: {done} из {len(states)}</b>\n" + "\n".join(lines))
+
+    eaten = await food.today_line(session, user) if "calories" in on else None
+    if eaten:
+        parts.append(eaten)
 
     if len(parts) == 1:
         parts.append("Сегодня без дел и привычек. Хорошего вечера!")

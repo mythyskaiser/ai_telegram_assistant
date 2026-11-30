@@ -15,7 +15,14 @@ from app.llm.prompts import SYSTEM_RULES, build_context
 from app.llm.tools import registry
 from app.llm.usage import Usage, read_usage, total_cost
 from app.timeutils import get_tz
-from tests.conftest import USER_ID, FakeLLM, FakeTelegram, UpdateFactory
+from tests.conftest import (
+    DEFAULT_FEATURES,
+    DEFAULT_TOOLS,
+    USER_ID,
+    FakeLLM,
+    FakeTelegram,
+    UpdateFactory,
+)
 
 NOW = dt.datetime(2026, 11, 29, 12, 0, tzinfo=dt.UTC)
 
@@ -46,13 +53,14 @@ def test_every_tool_belongs_to_exactly_one_place() -> None:
 
 
 def test_frozen_feature_stops_the_ones_that_need_it() -> None:
-    everything = {feature.key for feature in features.FEATURES}
+    # У нового человека работает всё, кроме функций «по желанию»: их включают сами.
+    everything = DEFAULT_FEATURES
     assert features.active_keys(user_with(), NOW) == everything
-    assert features.allowed_tools(user_with(), NOW) == set(registry.names)
+    assert features.allowed_tools(user_with(), NOW) == set(DEFAULT_TOOLS)
 
     # Заморожен календарь: вместе с ним стоит план дня, хотя его человек не трогал.
     user = user_with({"calendar": None})
-    assert features.frozen_keys(user, NOW) == {"calendar"}
+    assert features.frozen_keys(user, NOW) == {"calendar", "calories"}
     assert features.active_keys(user, NOW) == everything - {"calendar", "plan"}
     waiting = features.missing_requirements(user, NOW)
     assert list(waiting) == ["plan"] and [f.key for f in waiting["plan"]] == ["calendar"]
@@ -66,7 +74,7 @@ def test_frozen_feature_stops_the_ones_that_need_it() -> None:
     # Вернули календарь — план дня ожил сам: его никто не замораживал.
     assert features.active_keys(user_with({}), NOW) == everything
     # Неизвестное название в базе не ломает бота.
-    assert features.frozen_keys(user_with({"teleport": None}), NOW) == set()
+    assert features.frozen_keys(user_with({"teleport": None}), NOW) == {"calories"}
 
 
 def test_freeze_until_a_date_ends_by_itself() -> None:
@@ -77,8 +85,27 @@ def test_freeze_until_a_date_ends_by_itself() -> None:
     assert "mark_habit_done" in features.allowed_tools(user, NOW + dt.timedelta(days=3))
 
 
+def test_opt_in_feature_is_off_until_the_person_enables_it() -> None:
+    user = user_with()
+    assert features.not_enabled(user) == {"calories"}
+    assert "log_food" not in features.allowed_tools(user, NOW)
+
+    features.unfreeze(user, ["calories"])  # «включи дневник калорий»
+    assert features.not_enabled(user) == set() and features.is_on(user, "calories", NOW)
+    assert "log_food" in features.allowed_tools(user, NOW)
+
+    # Дальше она ведёт себя как любая другая: заморозили на срок — потом вернулась сама.
+    features.freeze(user, ["calories"], NOW + dt.timedelta(days=2))
+    assert not features.is_on(user, "calories", NOW)
+    assert features.is_on(user, "calories", NOW + dt.timedelta(days=3))
+    assert features.not_enabled(user) == set()
+    # Инструменты таких функций стоят в конце списка: порядок остальных от них не зависит.
+    optional = [name for name in registry.names if name not in DEFAULT_TOOLS]
+    assert registry.names == [*DEFAULT_TOOLS, *optional] and len(optional) == 5
+
+
 def test_tool_order_does_not_depend_on_the_set() -> None:
-    names = registry.names
+    names = DEFAULT_TOOLS
     allowed = features.allowed_tools(user_with({"habits": None, "mail": None}), NOW)
     kept = [schema["function"]["name"] for schema in registry.schemas(allowed)]
     # Порядок прежний, пропали только инструменты замороженных функций и тех, что без них стоят.
@@ -99,7 +126,7 @@ async def test_model_gets_only_tools_of_enabled_features(
 ) -> None:
     llm.say("Привет!")
     await tg.text("привет")
-    assert tool_names(llm.requests[-1]) == registry.names
+    assert tool_names(llm.requests[-1]) == DEFAULT_TOOLS
 
     async with deps.db.session() as session:
         stored = await session.get(User, USER_ID)
@@ -112,7 +139,7 @@ async def test_model_gets_only_tools_of_enabled_features(
     await tg.text("хочу каждый день делать зарядку")
     sent = tool_names(llm.requests[-2])
     assert "start_habit_tracking" not in sent and "mark_habit_done" not in sent
-    assert len(sent) == len(registry.names) - 4
+    assert len(sent) == len(DEFAULT_TOOLS) - 4
     assert llm.tool_results()[-1] == {"error": "эта функция сейчас выключена у пользователя"}
 
 
@@ -134,7 +161,7 @@ async def test_every_model_call_is_accounted(
 
     # След ответа: два обращения к модели, в первом выбран инструмент, во втором — ответ.
     first, second = reply.steps
-    assert (first.number, second.number) == (1, 2) and first.tools_offered == len(registry.names)
+    assert (first.number, second.number) == (1, 2) and first.tools_offered == len(DEFAULT_TOOLS)
     (call,) = first.calls
     assert call.name == "add_to_shopping_list" and "молоко" in call.arguments
     assert "Молоко" in call.result and second.calls == []

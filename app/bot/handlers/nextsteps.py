@@ -7,25 +7,30 @@ import datetime as dt
 
 from aiogram import Router
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardMarkup, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.bot import food
 from app.bot.formatting import esc
 from app.bot.handlers.chat import process_text
 from app.bot.keyboards import NextCb
-from app.bot.nextsteps import ACTION_KIND, PHRASES, REMIND_BEFORE
+from app.bot.nextsteps import ACTION_KIND, FOOD_ACTION, PHRASES, REMIND_BEFORE
 from app.bot.screens import SCREEN_NAMES, send_screen
 from app.bot.sending import send_html
 from app.db.models import User
 from app.deps import Deps
 from app.errors import AssistantError
-from app.services import actions, activity, history, reminders
+from app.services import actions, activity, history, nutrition, reminders
 from app.services.users import now_for, tz_of
 from app.timeutils import fmt_datetime_relative
 
 router = Router(name="nextsteps")
 
 OUTDATED = "Кнопка устарела. Попроси меня об этом словами."
+# Кнопки, привязанные к одному действию: в статистике они считаются по виду, без ссылки.
+ONE_TIME = ("remind", "undo", "food_undo", "food_fix")
+# По этому началу видно, что бот ждёт правку записи дневника калорий.
+FIX_PROMPT = "✏️ Напиши, что исправить"
 
 
 async def _drop_pressed(query: CallbackQuery) -> None:
@@ -48,7 +53,7 @@ async def on_next_step(
     query: CallbackQuery, callback_data: NextCb, deps: Deps, session: AsyncSession, user: User
 ) -> None:
     action, ref = callback_data.action, callback_data.ref
-    key = action if action in ("remind", "undo") else f"{action}:{ref}"
+    key = action if action in ONE_TIME else f"{action}:{ref}"
     await activity.record(session, user.id, deps.stats_day(), "hint_click", key[:64])
 
     if action == "screen" and ref in SCREEN_NAMES:
@@ -64,6 +69,10 @@ async def on_next_step(
         await _remind(query, ref, session, user)
     elif action == "undo":
         await _undo(query, ref, deps, session, user)
+    elif action == "food_undo":
+        await _food_undo(query, ref, deps, session, user)
+    elif action == "food_fix":
+        await _food_fix(query, ref, session, user)
     else:
         await query.answer(OUTDATED, show_alert=True)
 
@@ -132,6 +141,77 @@ async def _undo(
                 "role": "assistant",
                 "content": f"(Пользователь нажал кнопку «Отменить»: только что созданное "
                 f"событие «{title}» удалено из календаря.)",
+            }
+        ],
+    )
+
+
+def _entries_text(entries: list[dict[str, object]]) -> str:
+    return "; ".join(f"{e['title']} — {e['kcal']} ккал (id {e['id']})" for e in entries)
+
+
+async def _food_undo(
+    query: CallbackQuery, ref: str, deps: Deps, session: AsyncSession, user: User
+) -> None:
+    """Убирает из дневника калорий то, что ассистент только что записал."""
+    action = await actions.pop(session, ref, user.id, FOOD_ACTION)
+    if action is None:
+        await _drop_pressed(query)
+        await query.answer(OUTDATED, show_alert=True)
+        return
+    entries: list[dict[str, object]] = action.payload["entries"]
+    removed = await nutrition.remove_entries(session, user.id, [int(e["id"]) for e in entries])  # type: ignore[call-overload]
+    await query.answer("Убрал")
+    if isinstance(query.message, Message):
+        with contextlib.suppress(TelegramBadRequest):
+            await query.message.edit_reply_markup(reply_markup=None)
+    if not removed:
+        return
+    day = removed[0].day
+    total = await nutrition.day_total(session, user.id, day)
+    names = ", ".join(esc(entry.title) for entry in removed)
+    await send_html(
+        deps.bot,
+        user.id,
+        f"🗑 Убрал из дневника: {names}.\nЗа день: {food.total_line(total, user.calorie_goal)}",
+    )
+    await history.append(
+        session,
+        user.id,
+        [
+            {
+                "role": "assistant",
+                "content": f"(Пользователь нажал кнопку «Убрать»: из дневника калорий удалено: "
+                f"{_entries_text(entries)}. За день теперь {total} ккал.)",
+            }
+        ],
+    )
+
+
+async def _food_fix(query: CallbackQuery, ref: str, session: AsyncSession, user: User) -> None:
+    """Просит написать, что исправить в только что сделанной записи дневника."""
+    action = await actions.get(session, ref, user.id, FOOD_ACTION)
+    if action is None or not isinstance(query.message, Message):
+        await _drop_pressed(query)
+        await query.answer(OUTDATED, show_alert=True)
+        return
+    entries: list[dict[str, object]] = action.payload["entries"]
+    titles = ", ".join(f"«{esc(str(e['title']))}»" for e in entries)
+    await query.answer()
+    await query.message.answer(
+        f"{FIX_PROMPT} в записи {titles}: например, «там было 200 г» или «это 450 ккал».",
+        reply_markup=ForceReply(selective=True),
+    )
+    # Правку разберёт ассистент: ему нужно знать, о какой записи пойдёт речь.
+    await history.append(
+        session,
+        user.id,
+        [
+            {
+                "role": "assistant",
+                "content": f"(Пользователь нажал кнопку «Исправить» под записью дневника "
+                f"калорий: {_entries_text(entries)}. Следующим сообщением он напишет, что "
+                "исправить, — внеси правку через edit_food_entry.)",
             }
         ],
     )

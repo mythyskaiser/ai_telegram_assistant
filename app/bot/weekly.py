@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import features
+from app.bot import food
 from app.bot import formatting as fmt
 from app.bot.keyboards import weekly_subscribe_keyboard
 from app.db.models import (
@@ -29,7 +30,7 @@ from app.db.models import (
 from app.deps import Deps
 from app.errors import AssistantError
 from app.google.calendar import CalendarEvent
-from app.services import dates, habits
+from app.services import dates, habits, nutrition
 from app.services.activity import MESSAGE_KINDS
 from app.services.users import now_for, tz_of
 from app.timeutils import MONTHS_GEN, WEEKDAYS, WEEKDAYS_SHORT, day_bounds, fmt_time, utcnow
@@ -336,6 +337,10 @@ async def summary(
         if calendar:
             sections.append(calendar)
         upcoming_events = await _events(deps, session, user, end, end + dt.timedelta(days=DAYS))
+    if "calories" in on:
+        eaten = food.period_section(await nutrition.period_stats(session, user, first, last))
+        if eaten:
+            sections.append(eaten)
     small = await _small_sections(session, user, start, end, on)
     if small:
         sections.append("\n".join(small))

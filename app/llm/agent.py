@@ -24,6 +24,7 @@ from app.google.gateway import GoogleGateway
 from app.llm.prompts import SYSTEM_RULES, build_context
 from app.llm.tools.registry import (
     Confirmation,
+    PortionQuestion,
     SavedFact,
     ToolContext,
     ToolLimits,
@@ -65,6 +66,8 @@ class AgentReply:
     confirmations: list[Confirmation] = field(default_factory=list)
     # Факты, которые ассистент запомнил в этом ходе: бот покажет их с кнопкой «Забыть».
     saved_facts: list[SavedFact] = field(default_factory=list)
+    # Вопросы «какую часть блюда записать» — с кнопками выбора.
+    portion_questions: list[PortionQuestion] = field(default_factory=list)
     # Готовые экраны бота, которые нужно прислать вслед за ответом.
     screens: list[str] = field(default_factory=list)
     # Обращения к разработчикам, которые нужно переслать им.
@@ -85,11 +88,27 @@ NO_CAPTION = (
 )
 
 
-def user_content(text: str, attachments: Sequence[Attachment]) -> str | list[dict[str, Any]]:
-    """Реплика пользователя для модели: текст и, если есть, части с изображениями и файлами."""
+# То же для человека с включённым дневником калорий: еду на фото записываем сразу — так
+# договорено, а оценку легко поправить или убрать кнопкой под ответом.
+NO_CAPTION_FOOD = (
+    "Пользователь прислал это без пояснений. Если на изображении еда — оцени её и сразу запиши "
+    "в дневник калорий через log_food. Иначе коротко скажи, что здесь, и предложи, что с этим "
+    "можно сделать: добавить в календарь, в список дел или покупок, запомнить, — и ничего не "
+    "меняй, пока он не попросит."
+)
+
+
+def user_content(
+    text: str, attachments: Sequence[Attachment], *, food_diary: bool = False
+) -> str | list[dict[str, Any]]:
+    """Реплика пользователя для модели: текст и, если есть, части с изображениями и файлами.
+
+    `food_diary` — у человека включён дневник калорий: от этого зависит, что делать с фото
+    без подписи.
+    """
     if not attachments:
         return text
-    blocks = [text.strip() or NO_CAPTION]
+    blocks = [text.strip() or (NO_CAPTION_FOOD if food_diary else NO_CAPTION)]
     blocks += [doc for a in attachments if (doc := a.as_text())]
     parts: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(blocks)}]
     parts += [part for a in attachments if (part := a.content_part())]
@@ -175,7 +194,12 @@ class Agent:
         turn: list[dict[str, Any]] = [
             {"role": "user", "content": user_text_for_history(text, attachments)}
         ]
-        request = {"role": "user", "content": user_content(text, attachments)}
+        request = {
+            "role": "user",
+            "content": user_content(
+                text, attachments, food_diary=features.is_on(user, "calories", utcnow())
+            ),
+        }
         # Правила неизменны, а контекст (время, настройки, факты) идёт последним, после
         # реплики пользователя: так начало запроса совпадает у всех и всегда, и провайдер
         # берёт его из кеша. Ставить контекст сразу за правилами нельзя — см. app.llm.prompts.
@@ -286,6 +310,7 @@ class Agent:
             text=answer,
             confirmations=ctx.confirmations,
             saved_facts=ctx.saved_facts,
+            portion_questions=ctx.portion_questions,
             screens=ctx.screens,
             feedback_ids=ctx.feedback_ids,
             news_digest=ctx.news_digest,

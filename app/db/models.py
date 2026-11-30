@@ -67,6 +67,14 @@ class User(Base):
     # Значение — до какого момента; null — пока сам не включит. Данные при этом не удаляются.
     frozen_features: Mapped[dict[str, Any] | None] = mapped_column(JSON)
 
+    # Функции «по желанию», которые человек включил: ["calories"]. Остальные работают сразу.
+    enabled_features: Mapped[list[str] | None] = mapped_column(JSON)
+
+    # Дневник калорий: норма в день, которую человек задал себе сам, и данные, по которым
+    # бот может её подсказать: {"sex": "male", "height_cm": 180, "birth_year": 1995, ...}.
+    calorie_goal: Mapped[int | None] = mapped_column()
+    body_profile: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+
     # Итоги недели по воскресеньям: человек включает их сам, бот один раз предлагает.
     weekly_enabled: Mapped[bool] = mapped_column(default=False, server_default=text("0"))
     weekly_offered: Mapped[bool] = mapped_column(default=False, server_default=text("0"))
@@ -161,6 +169,38 @@ class TodoItem(Base):
     hidden: Mapped[bool] = mapped_column(default=False, server_default=text("0"))
     created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
     done_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
+
+
+class FoodEntry(Base):
+    """Запись дневника калорий: что съедено и сколько это примерно килокалорий."""
+
+    __tablename__ = "food_log"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    # День, к которому относится запись, по часам пользователя.
+    day: Mapped[dt.date] = mapped_column(Date, index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    kcal: Mapped[int] = mapped_column()
+    grams: Mapped[int | None] = mapped_column()
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
+class WeightEntry(Base):
+    """Вес человека в какой-то день. На один день — одна запись, последняя."""
+
+    __tablename__ = "weight_log"
+    __table_args__ = (UniqueConstraint("user_id", "day", name="uq_weight_user_day"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    day: Mapped[dt.date] = mapped_column(Date)
+    kg: Mapped[float] = mapped_column()
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
 
 
 class Reminder(Base):

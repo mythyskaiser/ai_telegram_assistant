@@ -18,7 +18,12 @@ from aiogram.types import (
 
 from app import menu
 from app.bot.formatting import esc, render_llm_text, split_message
-from app.bot.keyboards import confirm_keyboard, main_menu, saved_fact_keyboard
+from app.bot.keyboards import (
+    confirm_keyboard,
+    main_menu,
+    portion_keyboard,
+    saved_fact_keyboard,
+)
 from app.db.models import User
 from app.llm.agent import AgentReply
 from app.timeutils import utcnow
@@ -65,6 +70,10 @@ async def send_agent_reply(
             reply_markup=confirm_keyboard(
                 confirmation.action_id, confirmation.yes_label, confirmation.no_label
             ),
+        )
+    for question in reply.portion_questions:
+        await message.answer(
+            f"🍽 {esc(question.text)}", reply_markup=portion_keyboard(question.action_id)
         )
     for fact in reply.saved_facts:
         # Память пополняется без спроса, поэтому каждый новый факт виден и отменяется кнопкой.

@@ -33,6 +33,7 @@ from aiogram.types import Chat, Message
 from aiogram.types import File as TgFile
 from aiogram.types import User as TgUser
 
+from app import features
 from app.bot.dispatcher import build_dispatcher
 from app.channels import ChannelReader
 from app.config import Settings
@@ -52,6 +53,14 @@ from app.weather import WeatherService
 from tests.fake_google import FakeGoogle
 from tests.fake_telegram_web import FakeChannels, FakeTelegraph
 from tests.fake_weather import FakeWeather, fake_internet
+
+# Функции и инструменты нового пользователя: всё, кроме функций «по желанию» (калории).
+DEFAULT_FEATURES = {feature.key for feature in features.FEATURES if not feature.opt_in}
+DEFAULT_TOOLS = [
+    name
+    for name in registry.names
+    if (owner := features.owner_of(name)) is None or not owner.opt_in
+]
 
 USER_ID = 1001
 ADMIN_ID = 9001  # разработчик, которому приходят идеи пользователей

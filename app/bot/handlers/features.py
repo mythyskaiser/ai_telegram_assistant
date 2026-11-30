@@ -71,16 +71,19 @@ async def on_feature(
         outcome = await freezing.apply(session, user, freeze=[feature.key])
         notice = f"«{feature.title}»: заморожено"
     elif action == "toggle":  # функция была заморожена — возвращаем
+        first_time = feature.key in features.not_enabled(user)
         outcome = await freezing.apply(session, user, unfreeze=[feature.key])
         still = outcome.waiting.get(feature.key)
-        notice = (
-            f"Включил, но не хватает: {freeze.names(still)}"
-            if still
-            else f"«{feature.title}» снова работает"
-        )
+        if still:
+            notice = f"Включил, но не хватает: {freeze.names(still)}"
+        elif first_time:
+            notice = f"«{feature.title}» включено"
+        else:
+            notice = f"«{feature.title}» снова работает"
     elif action in ("need", "on"):
+        first_time = feature.key in features.not_enabled(user)
         outcome = await freezing.apply(session, user, unfreeze=freeze.needed_keys(feature.key))
-        notice = f"«{feature.title}» снова работает"
+        notice = f"«{feature.title}» {'включено' if first_time else 'снова работает'}"
 
     if action == "on":
         # Кнопка под сообщением «функция заморожена»: экран функций здесь не нужен.

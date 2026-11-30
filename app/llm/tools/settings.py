@@ -19,7 +19,7 @@ Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 # Ключи функций из справочника; совпадение со справочником проверяет тест.
 FeatureKey = Literal[
     "calendar", "mail", "contacts", "weather", "shopping", "todo", "plan", "alarms", "notes",
-    "memory", "dates", "habits", "web", "news",
+    "memory", "dates", "habits", "web", "news", "calories",
 ]  # fmt: skip
 _FEATURE_KEYS = ", ".join(f"{f.key} — {f.title.lower()}" for f in features.FEATURES)
 
@@ -122,7 +122,14 @@ def settings_to_dict(user: User) -> dict[str, Any]:
     }
     if by_day:
         result["quiet_hours_by_day"] = by_day
-    frozen = features.frozen_until(user, utcnow())
+    waiting = features.not_enabled(user)
+    frozen = {
+        key: until
+        for key, until in features.frozen_until(user, utcnow()).items()
+        if key not in waiting
+    }
+    if waiting:
+        result["can_be_enabled"] = [features.BY_KEY[key].title for key in sorted(waiting)]
     if frozen:
         result["frozen_features"] = {
             features.BY_KEY[key].title: _until_text(until, user) or "пока не включит"

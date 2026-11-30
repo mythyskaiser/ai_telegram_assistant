@@ -59,6 +59,14 @@ class Confirmation:
 
 
 @dataclass(frozen=True)
+class PortionQuestion:
+    """Вопрос «какую часть блюда записать»: бот покажет его с кнопками выбора."""
+
+    action_id: str
+    text: str
+
+
+@dataclass(frozen=True)
 class SavedFact:
     """Факт, который ассистент только что запомнил: бот сообщит об этом и даст кнопку «Забыть»."""
 
@@ -90,6 +98,7 @@ class ToolContext:
     limits: ToolLimits = field(default_factory=ToolLimits)
     confirmations: list[Confirmation] = field(default_factory=list)
     saved_facts: list[SavedFact] = field(default_factory=list)
+    portion_questions: list[PortionQuestion] = field(default_factory=list)
     # Экраны, которые бот пришлёт после ответа, и просьба забыть текущий разговор.
     screens: list[str] = field(default_factory=list)
     forget_conversation: bool = False

@@ -26,6 +26,9 @@ class Feature:
     requires: tuple[str, ...] = ()
     # Команды бота, которые открывают экран этой функции и без неё не имеют смысла.
     commands: tuple[str, ...] = ()
+    # Функция выключена, пока человек сам её не включит: например, дневник калорий нужен
+    # не всем, а его инструменты удлиняли бы каждый запрос к модели.
+    opt_in: bool = False
 
 
 FEATURES: tuple[Feature, ...] = (
@@ -116,6 +119,14 @@ FEATURES: tuple[Feature, ...] = (
         ("add_news_channels", "remove_news_channels", "make_news_digest"),
         commands=("news",),
     ),
+    Feature(
+        "calories",
+        "Калории и вес",
+        "🍽",
+        ("log_food", "get_food_log", "edit_food_entry", "log_weight", "set_calorie_goal"),
+        commands=("food",),
+        opt_in=True,
+    ),
 )
 
 # Инструменты, которые есть всегда: через них человек управляет самим ассистентом.
@@ -162,9 +173,19 @@ def dependents(key: str) -> list[Feature]:
     return found
 
 
+def not_enabled(user: User) -> set[str]:
+    """Функции «по желанию», которые человек ещё ни разу не включал."""
+    enabled = set(user.enabled_features or [])
+    return {feature.key for feature in FEATURES if feature.opt_in and feature.key not in enabled}
+
+
 def frozen_keys(user: User, now: dt.datetime) -> set[str]:
-    """Функции, которые человек заморозил сам. Заморозка «до даты» кончается без напоминаний."""
-    frozen = set()
+    """Функции, которые сейчас выключены самим человеком.
+
+    Это замороженные им функции (заморозка «до даты» кончается без напоминаний) и функции
+    «по желанию», которые он ещё не включал.
+    """
+    frozen = not_enabled(user)
     for key, until in (user.frozen_features or {}).items():
         if key not in BY_KEY:
             continue
@@ -222,16 +243,21 @@ def freeze(user: User, keys: Iterable[str], until: dt.datetime | None = None) ->
 
 
 def unfreeze(user: User, keys: Iterable[str]) -> None:
+    """Возвращает функции в работу; функцию «по желанию» этим же включают в первый раз."""
     frozen = dict(user.frozen_features or {})
+    enabled = list(user.enabled_features or [])
     for key in keys:
         frozen.pop(key, None)
+        if key in BY_KEY and BY_KEY[key].opt_in and key not in enabled:
+            enabled.append(key)
     user.frozen_features = frozen
+    user.enabled_features = enabled
 
 
 def frozen_until(user: User, now: dt.datetime) -> dict[str, dt.datetime | None]:
     """Замороженные сейчас функции и до какого момента каждая (None — бессрочно)."""
     stored = user.frozen_features or {}
     return {
-        key: dt.datetime.fromisoformat(stored[key]) if stored[key] else None
+        key: dt.datetime.fromisoformat(stored[key]) if stored.get(key) else None
         for key in frozen_keys(user, now)
     }

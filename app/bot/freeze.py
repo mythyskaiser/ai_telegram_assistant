@@ -28,6 +28,7 @@ HINT = (
 
 # Отметка работающей функции. Не «✅»: это значок функции «Дела», рядом они сливались бы.
 ACTIVE_MARK = "🟢"
+OFF_MARK = "⚪"
 
 
 def names(items: list[Feature]) -> str:
@@ -47,11 +48,16 @@ def features_view(user: User) -> tuple[str, InlineKeyboardMarkup]:
     now = utcnow()
     frozen = features.frozen_until(user, now)
     waiting = features.missing_requirements(user, now)
+    never_on = features.not_enabled(user)
     lines = ["🧩 <b>Функции</b>", ""]
     states = []
     for feature in features.FEATURES:
         title = f"{feature.emoji} {esc(feature.title)}"
-        if feature.key in frozen:
+        if feature.key in never_on:
+            # Функция «по желанию»: её не замораживали — её ещё не включали.
+            mark = OFF_MARK
+            lines.append(f"{OFF_MARK} {title} — выключено, включается нажатием")
+        elif feature.key in frozen:
             mark = "❄️"
             term = until_label(frozen[feature.key], user)
             lines.append(f"❄️ {title} — {term or 'заморожено'}")
@@ -101,6 +107,9 @@ def refusal(feature: Feature, user: User) -> tuple[str, InlineKeyboardMarkup]:
             "Включить?"
         )
         return text, feature_on_keyboard(feature.key, "Включить всё нужное")
+    if feature.key in features.not_enabled(user):
+        text = f"{feature.emoji} Функция «{esc(feature.title)}» пока выключена. Включить?"
+        return text, feature_on_keyboard(feature.key, "Включить")
     term = until_label(features.frozen_until(user, now).get(feature.key), user)
     term = f" {term}" if term else ""
     text = f"❄️ Функция «{esc(feature.title)}» заморожена{term}. Данные на месте."
@@ -112,8 +121,9 @@ async def refuse(update: Update, feature: Feature, user: User) -> None:
     if isinstance(update.message, Message):
         await update.message.answer(text, reply_markup=keyboard)
     elif isinstance(update.callback_query, CallbackQuery):
+        state = "выключена" if feature.key in features.not_enabled(user) else "заморожена"
         await update.callback_query.answer(
-            f"Функция «{feature.title}» заморожена. Включить — /features", show_alert=True
+            f"Функция «{feature.title}» {state}. Включить — /features", show_alert=True
         )
 
 

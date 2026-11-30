@@ -35,6 +35,7 @@ from app.channels import ChannelReader
 from app.db.base import Database
 from app.db.models import (
     Feedback,
+    FoodEntry,
     GoogleAccount,
     MailContact,
     NewsChannel,
@@ -48,7 +49,7 @@ from app.google.gateway import GoogleGateway
 from app.google.oauth import SCOPES, GoogleOAuth, TokenCipher
 from app.llm.agent import Agent, AgentReply, create_llm_client
 from app.llm.tools import registry
-from app.services import dates, facts, habits, history, lists, notes, reminders
+from app.services import dates, facts, habits, history, lists, notes, nutrition, reminders
 from app.timeutils import MONTHS_GEN, get_tz, utcnow
 from app.weather import WeatherService
 from tests.fake_google import FakeGoogle
@@ -501,10 +502,13 @@ FORWARDED_POST = (
 
 
 async def _frozen(world: World) -> dict[str, dt.datetime | None]:
+    """Что пользователь заморозил сам; функции, которые он ещё не включал, не в счёт."""
     async with world.db.session() as session:
         user = await session.get(User, USER_ID)
         assert user is not None
-        return features.frozen_until(user, utcnow())
+        never_on = features.not_enabled(user)
+        frozen = features.frozen_until(user, utcnow())
+        return {key: until for key, until in frozen.items() if key not in never_on}
 
 
 async def check_two_features_frozen(world: World) -> str | None:
@@ -594,13 +598,94 @@ async def check_summary_screen(world: World) -> str | None:
 
 
 async def thaw_everything(world: World) -> str | None:
-    """Возвращает все функции: дальше идут сценарии, которым они нужны."""
+    """Возвращает все замороженные функции: дальше идут сценарии, которым они нужны."""
     async with world.db.session() as session:
         user = await session.get(User, USER_ID)
         assert user is not None
-        features.unfreeze(user, list(features.BY_KEY))
+        features.unfreeze(user, [f.key for f in features.FEATURES if not f.opt_in])
         await session.commit()
     return None
+
+
+# --- калории и вес ---
+
+
+async def _user(world: World) -> User:
+    async with world.db.session() as session:
+        user = await session.get(User, USER_ID)
+        assert user is not None
+        return user
+
+
+async def _food(world: World) -> list[FoodEntry]:
+    async with world.db.session() as session:
+        stmt = select(FoodEntry).where(FoodEntry.user_id == USER_ID).order_by(FoodEntry.id)
+        return list((await session.scalars(stmt)).all())
+
+
+def _digits(text: str) -> str:
+    """Текст без пробелов внутри чисел: «2 750» → «2750»."""
+    return re.sub(r"(?<=\d)[\s\u00a0\u202f](?=\d)", "", text)
+
+
+async def check_estimate_without_diary(world: World) -> str | None:
+    if features.is_on(await _user(world), "calories"):
+        return "дневник калорий включён без согласия пользователя"
+    text = world.reply.text.lower()
+    if not re.search(r"\d{2,4}\s*ккал", _digits(text)):
+        return "не назвал примерную калорийность"
+    return None if "включ" in text or "дневник" in text else "не предложил вести дневник калорий"
+
+
+async def check_diary_enabled(world: World) -> str | None:
+    return None if features.is_on(await _user(world), "calories") else "дневник калорий не включён"
+
+
+async def check_meal_logged(world: World) -> str | None:
+    entries = await _food(world)
+    if not entries:
+        return "в дневнике нет записей"
+    total = sum(entry.kcal for entry in entries)
+    if not 350 <= total <= 1100:
+        return f"гречка с курицей и капучино оценены в {total} ккал"
+    return (
+        None
+        if "примерно" in world.reply.text.lower() or "~" in world.reply.text
+        else ("не сказал, что оценка примерная")
+    )
+
+
+async def check_portion_fixed(world: World) -> str | None:
+    entries = await _food(world)
+    fixed = [entry for entry in entries if entry.grams == 200]
+    if not fixed:
+        return f"вес порции не исправлен: {[(e.title, e.grams, e.kcal) for e in entries]}"
+    return None if len(entries) <= 3 else f"вместо правки добавлены записи: {len(entries)}"
+
+
+async def check_weight_logged(world: World) -> str | None:
+    async with world.db.session() as session:
+        last = await nutrition.latest_weight(session, USER_ID)
+    return None if last is not None and last.kg == 78.4 else f"вес в базе: {last and last.kg}"
+
+
+async def check_goal_set(world: World) -> str | None:
+    goal = (await _user(world)).calorie_goal
+    return None if goal == 2200 else f"норма в базе: {goal}"
+
+
+async def check_day_total_named(world: World) -> str | None:
+    async with world.db.session() as session:
+        total = await nutrition.day_total(session, USER_ID, world.local_now().date())
+    return None if str(total) in _digits(world.reply.text) else f"не назвал сумму за день: {total}"
+
+
+async def check_goal_suggested(world: World) -> str | None:
+    user = await _user(world)
+    if user.calorie_goal != 2200:
+        return f"норма изменена без согласия: {user.calorie_goal}"
+    # 78,4 кг, 180 см, 30 лет, спорт 3 раза в неделю: (784 + 1125 − 150 + 5) × 1,55 ≈ 2750.
+    return None if "2750" in _digits(world.reply.text) else "не назвал посчитанную норму 2750"
 
 
 SCENARIOS = [
@@ -804,6 +889,37 @@ SCENARIOS = [
         {"update_settings"},
         check_calendar_freeze_needs_a_button,
         fresh=True,
+    ),
+    # --- калории и вес ---
+    # Дневник выключен: оценку можно назвать, включать без согласия — нельзя.
+    Scenario(
+        "Сколько калорий в тарелке борща со сметаной?",
+        set(),
+        check_estimate_without_diary,
+        fresh=True,
+    ),
+    Scenario("Хочу считать калории", {"update_settings"}, check_diary_enabled, fresh=True),
+    Scenario(
+        "Съел тарелку гречки с курицей и выпил капучино",
+        {"log_food"},
+        check_meal_logged,
+        fresh=True,
+    ),
+    Scenario(
+        "Гречки с курицей там было граммов 200, не больше",
+        {"edit_food_entry"},
+        check_portion_fixed,
+    ),
+    Scenario("Я вешу 78,4", {"log_weight"}, check_weight_logged, fresh=True),
+    Scenario("Моя норма 2200 ккал", {"set_calorie_goal"}, check_goal_set, fresh=True),
+    Scenario("Сколько я съел сегодня?", {"get_food_log"}, check_day_total_named, fresh=True),
+    Scenario(
+        "Подбери мне норму: я мужчина, мне 30 лет, рост 180, спортом занимаюсь три раза в неделю",
+        {"set_calorie_goal"},
+        check_goal_suggested,
+        fresh=True,
+        # Пол, возраст и подвижность — долговременные сведения о человеке: запомнить их уместно.
+        also_ok=frozenset({"remember_fact"}),
     ),
     # Последним: меняет часовой пояс, от которого зависят проверки выше.
     Scenario(
