@@ -10,7 +10,7 @@ import datetime as dt
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any, get_type_hints
 from zoneinfo import ZoneInfo
@@ -148,10 +148,25 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return list(self._tools)
 
-    def schemas(self) -> list[dict[str, Any]]:
-        return [tool.schema() for tool in self._tools.values()]
+    def schemas(self, allowed: Collection[str] | None = None) -> list[dict[str, Any]]:
+        """Описания инструментов для модели в порядке регистрации.
 
-    async def execute(self, name: str, raw_arguments: str | None, ctx: ToolContext) -> str:
+        `allowed` — названия инструментов включённых функций; None — все. Порядок от набора
+        не зависит: он влияет на поведение модели и на кеш запроса у провайдера.
+        """
+        return [
+            tool.schema()
+            for tool in self._tools.values()
+            if allowed is None or tool.name in allowed
+        ]
+
+    async def execute(
+        self,
+        name: str,
+        raw_arguments: str | None,
+        ctx: ToolContext,
+        allowed: Collection[str] | None = None,
+    ) -> str:
         """Выполняет инструмент и возвращает JSON-строку для LLM.
 
         Ошибки не пробрасываются, а возвращаются в поле `error`: модель сама объяснит
@@ -160,6 +175,9 @@ class ToolRegistry:
         tool = self._tools.get(name)
         if tool is None:
             return _dump({"error": f"неизвестный инструмент: {name}"})
+        if allowed is not None and name not in allowed:
+            # Модель не получала этот инструмент, но могла вспомнить его из истории диалога.
+            return _dump({"error": "эта функция сейчас выключена у пользователя"})
         try:
             args = tool.args_model.model_validate(json.loads(raw_arguments or "{}"))
         except (ValidationError, ValueError) as exc:

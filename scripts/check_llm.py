@@ -71,6 +71,11 @@ class World:
     db: Database
     google: FakeGoogle
     reply: AgentReply = field(default_factory=lambda: AgentReply(text=""))
+    # Сколько всего ушло на прогон: обращений к модели, токенов и рублей.
+    calls: int = 0
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    cost: float = 0.0
     started: dt.datetime = field(default_factory=utcnow)
 
     def local_now(self) -> dt.datetime:
@@ -290,8 +295,11 @@ async def check_weekend_quiet_hours(world: World) -> str | None:
 
 async def alarm_has_fired(world: World) -> str | None:
     async with world.db.session() as session:
+        # Время в записи — настоящее: настоящий бот пишет в историю момент срабатывания, и
+        # расхождение с текущим временем сбивало бы модель («отложи» от какого момента?).
+        fired = world.local_now().strftime("%H:%M")
         await history.note_bot_message(
-            session, USER_ID, "Сработал будильник с текстом «Выпить таблетку» в 16:20."
+            session, USER_ID, f"Сработал будильник с текстом «Выпить таблетку» в {fired}."
         )
         await session.commit()
     return None
@@ -765,6 +773,13 @@ async def run() -> int:
 
     total = len(SCENARIOS)
     print(f"\nИтог: {total - failures} из {total} сценариев пройдено.")
+    if world.calls:
+        cached = 100 * world.cached_tokens / max(1, world.prompt_tokens)
+        print(
+            f"Обращений к модели: {world.calls}, в среднем {world.prompt_tokens // world.calls} "
+            f"токенов на запрос, из кеша {cached:.0f}%. Стоимость прогона: {world.cost:.2f} ₽, "
+            f"в среднем {world.cost / total:.3f} ₽ на сценарий."
+        )
     return 1 if failures else 0
 
 
@@ -802,9 +817,15 @@ async def play(number: int, scenario: Scenario, agent: Agent, world: World) -> b
         problem = await scenario.check(world)
 
     used = ", ".join(world.reply.tools_used) or "—"
+    steps = world.reply.steps
+    cost = sum(step.usage.cost or 0 for step in steps)
+    world.calls += len(steps)
+    world.prompt_tokens += sum(step.usage.prompt_tokens for step in steps)
+    world.cached_tokens += sum(step.usage.cached_tokens for step in steps)
+    world.cost += cost
     answer = " ".join(world.reply.text.split())
     print(f"{'✗' if problem else '✓'} {number:>2}. {scenario.title}")
-    print(f"      инструменты: {used} · {elapsed:.1f} с")
+    print(f"      инструменты: {used} · {elapsed:.1f} с · {cost:.3f} ₽")
     print(f"      ответ: {answer[:260]}{'…' if len(answer) > 260 else ''}")
     if problem:
         print(f"      ПРОБЛЕМА: {problem}")

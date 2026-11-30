@@ -62,6 +62,10 @@ class User(Base):
 
     # Новости из каналов: время ежедневной сводки (None — только по запросу) и момент
     # последней сводки, с которого отсчитывается следующая.
+    # Функции, которые человек заморозил: {"habits": null, "news": "2026-12-07T00:00:00+00:00"}.
+    # Значение — до какого момента; null — пока сам не включит. Данные при этом не удаляются.
+    frozen_features: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+
     news_time: Mapped[str | None] = mapped_column(String(5))
     news_last_sent: Mapped[dt.date | None] = mapped_column(Date)
     news_last_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
@@ -355,3 +359,27 @@ class MailContact(Base):
     def title(self) -> str:
         """Как называть отправителя: записанное имя, а без него — адрес."""
         return self.name or self.email
+
+
+class LlmCall(Base):
+    """Одно обращение к модели: токены, стоимость, время и выбранные инструменты.
+
+    Текстов сообщений здесь нет — только цифры и названия инструментов. По этим записям
+    считаются расходы и статистика.
+    """
+
+    __tablename__ = "llm_calls"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow, index=True)
+    model: Mapped[str] = mapped_column(String(128))
+    prompt_tokens: Mapped[int] = mapped_column(default=0)
+    cached_tokens: Mapped[int] = mapped_column(default=0)
+    completion_tokens: Mapped[int] = mapped_column(default=0)
+    reasoning_tokens: Mapped[int] = mapped_column(default=0)
+    cost: Mapped[float | None] = mapped_column()  # в рублях, если провайдер сообщил
+    seconds: Mapped[float] = mapped_column(default=0.0)
+    tools: Mapped[list[str] | None] = mapped_column(JSON)  # названия выбранных инструментов

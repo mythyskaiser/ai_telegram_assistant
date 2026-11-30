@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -13,8 +14,9 @@ import openai
 from openai import AsyncOpenAI
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import features
 from app.channels import ChannelReader
-from app.db.models import User
+from app.db.models import LlmCall, User
 from app.errors import LLMError
 from app.files import Attachment
 from app.google.gateway import GoogleGateway
@@ -26,8 +28,10 @@ from app.llm.tools.registry import (
     ToolLimits,
     ToolRegistry,
 )
+from app.llm.usage import Step, ToolTrace, read_usage, readable_json, shorten
 from app.services import contacts, facts, history, news
 from app.services.users import now_for
+from app.timeutils import utcnow
 from app.weather import WeatherService
 
 log = logging.getLogger(__name__)
@@ -50,6 +54,8 @@ class AgentReply:
     # Нужно подготовить и прислать сводку новостей из каналов.
     news_digest: bool = False
     tools_used: list[str] = field(default_factory=list)
+    # Обращения к модели, из которых сложился ответ: токены, стоимость, выбранные инструменты.
+    steps: list[Step] = field(default_factory=list)
 
 
 NO_CAPTION = (
@@ -151,14 +157,18 @@ class Agent:
         ]
         request = {"role": "user", "content": user_content(text, attachments)}
         messages = [{"role": "system", "content": system}, *past, request]
-        tools = self._registry.schemas()
+        # Модель получает инструменты только тех функций, которые у человека включены.
+        allowed = features.allowed_tools(user, utcnow())
+        tools = self._registry.schemas(allowed)
         tools_used: list[str] = []
+        steps: list[Step] = []
         # Чтение истории завершено; не держим транзакцию открытой, пока отвечает LLM.
         await session.commit()
 
         answer: str | None = None
         for _ in range(self._max_tool_rounds):
-            message = await self._complete(messages, tools)
+            message, step = await self._complete(messages, tools, number=len(steps) + 1)
+            steps.append(step)
             calls = [c for c in (message.tool_calls or []) if getattr(c, "function", None)]
             if not calls:
                 answer = message.content
@@ -184,9 +194,16 @@ class Agent:
             for call in calls:
                 tools_used.append(call.function.name)
                 output = await self._registry.execute(
-                    call.function.name, call.function.arguments, ctx
+                    call.function.name, call.function.arguments, ctx, allowed
                 )
                 results.append({"role": "tool", "tool_call_id": call.id, "content": output})
+                step.calls.append(
+                    ToolTrace(
+                        call.function.name,
+                        shorten(readable_json(call.function.arguments)),
+                        shorten(output),
+                    )
+                )
             # Изменения инструментов фиксируются сразу, чтобы блокировка записи в SQLite
             # не висела всё время следующего запроса к LLM.
             await session.commit()
@@ -196,7 +213,10 @@ class Agent:
         else:
             # Лимит шагов исчерпан: просим итог без новых вызовов инструментов.
             log.warning("пользователь %s: исчерпан лимит вызовов инструментов", user.id)
-            message = await self._complete(messages, tools, tool_choice="none")
+            message, step = await self._complete(
+                messages, tools, tool_choice="none", number=len(steps) + 1
+            )
+            steps.append(step)
             answer = message.content
 
         answer = (answer or "").strip() or EMPTY_REPLY
@@ -206,6 +226,20 @@ class Agent:
             await history.clear(session, user.id)
         else:
             await history.append(session, user.id, turn)
+        for step in steps:
+            session.add(
+                LlmCall(
+                    user_id=user.id,
+                    model=self._model,
+                    prompt_tokens=step.usage.prompt_tokens,
+                    cached_tokens=step.usage.cached_tokens,
+                    completion_tokens=step.usage.completion_tokens,
+                    reasoning_tokens=step.usage.reasoning_tokens,
+                    cost=step.usage.cost,
+                    seconds=round(step.seconds, 2),
+                    tools=[call.name for call in step.calls] or None,
+                )
+            )
         await session.commit()
         return AgentReply(
             text=answer,
@@ -215,6 +249,7 @@ class Agent:
             feedback_ids=ctx.feedback_ids,
             news_digest=ctx.news_digest,
             tools_used=tools_used,
+            steps=steps,
         )
 
     async def _complete(
@@ -222,13 +257,18 @@ class Agent:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         tool_choice: str = "auto",
-    ) -> Any:
+        *,
+        number: int = 1,
+    ) -> tuple[Any, Step]:
         """Один запрос к модели с жёстким пределом ожидания и одним повтором.
+
+        Возвращает сообщение модели и учёт этого шага: время, токены, стоимость.
 
         Таймаут HTTP-клиента ограничивает паузу между порциями данных, а не весь запрос,
         поэтому зависшее соединение могло бы держать пользователя минутами. Здесь попытка
         обрывается целиком, а повтор идёт уже по новому соединению.
         """
+        started = time.monotonic()
         for attempt in range(1, LLM_ATTEMPTS + 1):
             try:
                 async with asyncio.timeout(self._request_timeout):
@@ -255,5 +295,11 @@ class Agent:
                 raise LLMError(f"LLM вернула ошибку {exc.status_code}.") from exc
             if not response.choices:
                 raise LLMError("LLM вернула пустой ответ.")
-            return response.choices[0].message
+            step = Step(
+                number=number,
+                seconds=time.monotonic() - started,
+                usage=read_usage(response),
+                tools_offered=len(tools),
+            )
+            return response.choices[0].message, step
         raise LLMError("LLM не ответила вовремя.")  # недостижимо, нужно для проверки типов

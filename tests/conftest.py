@@ -244,6 +244,8 @@ class FakeLLM:
     def __init__(self) -> None:
         self.script: list[Any] = []
         self.requests: list[dict[str, Any]] = []
+        # Учёт, который провайдер прикладывает к ответу: токены и стоимость. None — не сообщает.
+        self.usage: Any = None
         self._ids = itertools.count(1)
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
 
@@ -287,7 +289,7 @@ class FakeLLM:
             message = SimpleNamespace(content=None, tool_calls=tool_calls)
         else:
             message = SimpleNamespace(content=step, tool_calls=None)
-        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=self.usage)
 
     def tool_results(self, request_index: int = -1) -> list[dict[str, Any]]:
         """Результаты инструментов, которые модель увидела в указанном запросе."""
