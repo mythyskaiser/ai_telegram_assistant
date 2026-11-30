@@ -130,6 +130,20 @@ class NextCb(CallbackData, prefix="nx"):
     ref: str = ""
 
 
+class FriendCb(CallbackData, prefix="fr"):
+    # invite — получить ссылку-приглашение; remove — убрать друга (ref — его id);
+    # accept и decline — ответ на приглашение (ref — его код).
+    action: str
+    ref: str = ""
+
+
+class MeetCb(CallbackData, prefix="mt"):
+    """Ответ на предложение встречи от друга."""
+
+    ok: bool
+    proposal_id: int
+
+
 class NagCb(CallbackData, prefix="ng"):
     """Ответ на настойчивое напоминание."""
 
@@ -675,3 +689,58 @@ def nag_keyboard(reminder_id: int, *, asking: bool) -> InlineKeyboardMarkup:
         row.append(button("⏳ Ещё нет", "later"))
     row.append(button("Пропустить", "skip"))
     return InlineKeyboardMarkup(inline_keyboard=[row])
+
+
+def friends_keyboard(friends: Sequence[User]) -> InlineKeyboardMarkup:
+    """Экран друзей: приглашение и кнопка на каждого друга, чтобы убрать его."""
+    rows = [
+        [
+            InlineKeyboardButton(
+                text="➕ Пригласить друга", callback_data=FriendCb(action="invite").pack()
+            )
+        ]
+    ]
+    rows += [
+        [
+            InlineKeyboardButton(
+                text=_short(f"✖ {friend.first_name or friend.username or friend.id}"),
+                callback_data=FriendCb(action="remove", ref=str(friend.id)).pack(),
+            )
+        ]
+        for friend in friends[:MAX_LIST_BUTTONS]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def invite_answer_keyboard(token: str) -> InlineKeyboardMarkup:
+    """Кнопки под приглашением в друзья."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Принять", callback_data=FriendCb(action="accept", ref=token).pack()
+                ),
+                InlineKeyboardButton(
+                    text="Отклонить", callback_data=FriendCb(action="decline", ref=token).pack()
+                ),
+            ]
+        ]
+    )
+
+
+def proposal_keyboard(proposal_id: int) -> InlineKeyboardMarkup:
+    """Кнопки под предложением встречи. Встречного предложения нет — только да или нет."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Подходит",
+                    callback_data=MeetCb(ok=True, proposal_id=proposal_id).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="Не подходит",
+                    callback_data=MeetCb(ok=False, proposal_id=proposal_id).pack(),
+                ),
+            ]
+        ]
+    )

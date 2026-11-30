@@ -53,6 +53,7 @@ BUTTONS: tuple[MenuButton, ...] = (
     MenuButton("subscriptions", "🔎 Сводки", "web", screen="subscriptions"),
     MenuButton("features", "🧩 Функции", screen="features"),
     MenuButton("food", "🍽 Калории", "calories", screen="food"),
+    MenuButton("friends", "🤝 Друзья", "friends", screen="friends"),
 )
 BY_KEY: dict[str, MenuButton] = {button.key: button for button in BUTTONS}
 BY_LABEL: dict[str, MenuButton] = {button.label: button for button in BUTTONS}

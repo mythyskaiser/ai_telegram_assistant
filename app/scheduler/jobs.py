@@ -39,6 +39,7 @@ from app.services import (
     actions,
     activity,
     contacts,
+    friends,
     habits,
     history,
     lists,
@@ -615,5 +616,6 @@ async def cleanup(deps: Deps) -> None:
         await web.purge_old_log(session, now - dt.timedelta(days=90))
         keep_from = now - dt.timedelta(days=90)
         await activity.purge_old(session, keep_from.date(), keep_from)
+        await friends.purge_old(session, now)
         await session.execute(delete(OAuthState).where(OAuthState.created_at < now - STATE_TTL))
         await session.commit()

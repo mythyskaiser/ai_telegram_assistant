@@ -30,6 +30,7 @@ from . import (  # noqa: F401  isort: skip
     news,
     feedback,
     nutrition,
+    friends,
 )
 
 __all__ = ["Confirmation", "ToolContext", "ToolRegistry", "registry"]

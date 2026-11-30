@@ -138,10 +138,12 @@ class UpdateFactory:
         self._dispatcher = dispatcher
         self._bot = bot
         self._ids = itertools.count(1)
+        # Имена в Telegram для людей, которых в тесте несколько: id → (имя, @имя).
+        self.names: dict[int, tuple[str, str]] = {}
 
-    @staticmethod
-    def _user(user_id: int) -> dict[str, Any]:
-        return {"id": user_id, "is_bot": False, "first_name": "Иван", "username": "ivan"}
+    def _user(self, user_id: int) -> dict[str, Any]:
+        first_name, username = self.names.get(user_id, ("Иван", "ivan"))
+        return {"id": user_id, "is_bot": False, "first_name": first_name, "username": username}
 
     def _message(self, user_id: int, **extra: Any) -> dict[str, Any]:
         return {

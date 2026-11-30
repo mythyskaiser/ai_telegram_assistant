@@ -7,19 +7,21 @@ import re
 from collections.abc import Awaitable, Callable
 
 from aiogram import Router
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import CallbackQuery, Message
 from aiogram.utils.chat_action import ChatActionSender
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import features
 from app.bot import freeze
+from app.bot import friends as friends_view
 from app.bot.formatting import esc, format_web_answer
 from app.bot.keyboards import ConfirmCb
 from app.bot.sending import drop_keyboard, edit_or_ignore, menu_state, refresh_menu
 from app.db.models import PendingAction, User
 from app.deps import Deps
 from app.errors import AssistantError
-from app.services import actions, freezing, history, web
+from app.services import actions, freezing, friends, history, web
 from app.services.users import now_for
 
 router = Router(name="confirm")
@@ -219,9 +221,45 @@ async def _freeze(
     )
 
 
+async def _send_proposal(
+    action: PendingAction, ok: bool, deps: Deps, session: AsyncSession, user: User
+) -> tuple[str, str]:
+    """Предложение встречи другу: уходит только после согласия того, кто предлагает."""
+    title: str = action.payload["title"]
+    friend = await session.get(User, action.payload["friend_id"])
+    if not ok or friend is None:
+        return (
+            "👌 Никому ничего не отправил.",
+            f"Пользователь не стал отправлять предложение встречи «{title}».",
+        )
+    if not await friends.are_friends(session, user.id, friend.id):
+        raise AssistantError("этого человека больше нет в друзьях")
+    start = dt.datetime.fromisoformat(action.payload["start"])
+    end = dt.datetime.fromisoformat(action.payload["end"])
+    proposal = await friends.create_proposal(
+        session, user, friend, title=title, start=start, end=end
+    )
+    await session.commit()
+    try:
+        await friends_view.send_proposal(deps, user, friend, proposal)
+    except TelegramAPIError as exc:
+        proposal.status = "declined"
+        raise AssistantError(
+            f"{friends.display_name(friend)} сейчас недоступен в Telegram — возможно, он "
+            "остановил бота"
+        ) from exc
+    name = friends.display_name(friend)
+    when = friends_view.when_for(user, start, end)
+    return (
+        f"📨 Отправил {esc(name)} предложение: «{esc(title)}», {when}. Сообщу, когда ответит.",
+        f"Предложение встречи «{title}» ({when}) отправлено другу {name}; ждём его ответа.",
+    )
+
+
 _HANDLERS: dict[str, Callable[..., Awaitable[tuple[str, str]]]] = {
     "delete_event": _delete_event,
     "day_plan": _apply_day_plan,
     "web_search": _web_search,
     "freeze": _freeze,
+    "meeting_proposal": _send_proposal,
 }

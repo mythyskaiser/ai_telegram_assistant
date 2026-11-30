@@ -120,6 +120,15 @@ FEATURES: tuple[Feature, ...] = (
         commands=("news",),
     ),
     Feature(
+        "friends",
+        "Друзья и общее время",
+        "🤝",
+        ("invite_friend", "find_time_with_friend", "propose_meeting"),
+        requires=("calendar",),
+        commands=("friends",),
+        opt_in=True,
+    ),
+    Feature(
         "calories",
         "Калории и вес",
         "🍽",

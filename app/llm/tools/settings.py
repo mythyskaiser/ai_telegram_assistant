@@ -19,7 +19,7 @@ Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 # Ключи функций из справочника; совпадение со справочником проверяет тест.
 FeatureKey = Literal[
     "calendar", "mail", "contacts", "weather", "shopping", "todo", "plan", "alarms", "notes",
-    "memory", "dates", "habits", "web", "news", "calories",
+    "memory", "dates", "habits", "web", "news", "friends", "calories",
 ]  # fmt: skip
 _FEATURE_KEYS = ", ".join(f"{f.key} — {f.title.lower()}" for f in features.FEATURES)
 

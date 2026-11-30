@@ -18,6 +18,7 @@ from app.bot.handlers import (
     feedback,
     files,
     food,
+    friends,
     google,
     insight,
     life,
@@ -51,6 +52,7 @@ COMMANDS = [
     BotCommand(command="evening", description="Итоги дня и планы на завтра"),
     BotCommand(command="summary", description="Итоги недели"),
     BotCommand(command="food", description="Дневник калорий"),
+    BotCommand(command="friends", description="Друзья и общее свободное время"),
     BotCommand(command="contacts", description="Важные отправители почты"),
     BotCommand(command="news", description="Новости из каналов"),
     BotCommand(command="subs", description="Сводки из интернета"),
@@ -68,6 +70,7 @@ COMMANDS = [
 _private = Router(name="private")
 _private.message.filter(F.chat.type == "private")
 _private.include_routers(
+    friends.router,
     start.router,
     agenda.router,
     lists.router,

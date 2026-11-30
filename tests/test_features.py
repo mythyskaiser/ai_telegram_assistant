@@ -24,6 +24,8 @@ from tests.conftest import (
     UpdateFactory,
 )
 
+# Функции, которые выключены, пока человек сам их не включит.
+OPTIONAL = {feature.key for feature in features.FEATURES if feature.opt_in}
 NOW = dt.datetime(2026, 11, 29, 12, 0, tzinfo=dt.UTC)
 
 
@@ -60,11 +62,11 @@ def test_frozen_feature_stops_the_ones_that_need_it() -> None:
 
     # Заморожен календарь: вместе с ним стоит план дня, хотя его человек не трогал.
     user = user_with({"calendar": None})
-    assert features.frozen_keys(user, NOW) == {"calendar", "calories"}
+    assert features.frozen_keys(user, NOW) == {"calendar"} | OPTIONAL
     assert features.active_keys(user, NOW) == everything - {"calendar", "plan"}
     waiting = features.missing_requirements(user, NOW)
     assert list(waiting) == ["plan"] and [f.key for f in waiting["plan"]] == ["calendar"]
-    assert [f.key for f in features.dependents("calendar")] == ["plan"]
+    assert [f.key for f in features.dependents("calendar")] == ["plan", "friends"]
     assert [f.key for f in features.dependents("mail")] == ["contacts"]
     assert features.dependents("habits") == []
     allowed = features.allowed_tools(user, NOW)
@@ -74,7 +76,7 @@ def test_frozen_feature_stops_the_ones_that_need_it() -> None:
     # Вернули календарь — план дня ожил сам: его никто не замораживал.
     assert features.active_keys(user_with({}), NOW) == everything
     # Неизвестное название в базе не ломает бота.
-    assert features.frozen_keys(user_with({"teleport": None}), NOW) == {"calories"}
+    assert features.frozen_keys(user_with({"teleport": None}), NOW) == OPTIONAL
 
 
 def test_freeze_until_a_date_ends_by_itself() -> None:
@@ -87,21 +89,21 @@ def test_freeze_until_a_date_ends_by_itself() -> None:
 
 def test_opt_in_feature_is_off_until_the_person_enables_it() -> None:
     user = user_with()
-    assert features.not_enabled(user) == {"calories"}
+    assert features.not_enabled(user) == OPTIONAL == {"calories", "friends"}
     assert "log_food" not in features.allowed_tools(user, NOW)
 
     features.unfreeze(user, ["calories"])  # «включи дневник калорий»
-    assert features.not_enabled(user) == set() and features.is_on(user, "calories", NOW)
+    assert features.not_enabled(user) == {"friends"} and features.is_on(user, "calories", NOW)
     assert "log_food" in features.allowed_tools(user, NOW)
 
     # Дальше она ведёт себя как любая другая: заморозили на срок — потом вернулась сама.
     features.freeze(user, ["calories"], NOW + dt.timedelta(days=2))
     assert not features.is_on(user, "calories", NOW)
     assert features.is_on(user, "calories", NOW + dt.timedelta(days=3))
-    assert features.not_enabled(user) == set()
+    assert features.not_enabled(user) == {"friends"}
     # Инструменты таких функций стоят в конце списка: порядок остальных от них не зависит.
     optional = [name for name in registry.names if name not in DEFAULT_TOOLS]
-    assert registry.names == [*DEFAULT_TOOLS, *optional] and len(optional) == 5
+    assert registry.names == [*DEFAULT_TOOLS, *optional] and len(optional) == 8
 
 
 def test_tool_order_does_not_depend_on_the_set() -> None:

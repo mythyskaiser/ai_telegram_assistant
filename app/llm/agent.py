@@ -31,7 +31,7 @@ from app.llm.tools.registry import (
     ToolRegistry,
 )
 from app.llm.usage import Step, ToolTrace, read_usage, readable_json, shorten
-from app.services import contacts, facts, history, news
+from app.services import contacts, facts, friends, history, news
 from app.services.users import now_for
 from app.timeutils import utcnow
 from app.weather import WeatherService
@@ -182,6 +182,7 @@ class Agent:
             known_facts=await facts.list_all(session, user.id),
             news_channels=await news.list_channels(session, user.id),
             mail_contacts=await contacts.list_contacts(session, user.id),
+            friends=await friends.list_friends(session, user.id),
         )
         past = await history.load(
             session,
