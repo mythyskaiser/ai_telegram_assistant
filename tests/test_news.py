@@ -819,6 +819,32 @@ async def test_forwarded_post_tells_the_assistant_which_channel_it_is(
     assert "(закрытый канал без @имени)" in llm.requests[-1]["messages"][-1]["content"]
 
 
+async def test_digest_never_starts_right_after_adding_channels(
+    deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, llm: FakeLLM, site: FakeChannels,
+    digest_llm: FakeDigestLLM, user: User,
+) -> None:  # fmt: skip
+    site.add_channel("ru2ch", "Ньюсач/Двач")
+    site.add_post("ru2ch", "Новость")
+    # «Хочу новости из канала» — ещё не просьба собрать платную сводку, даже если модель
+    # решила иначе и вызвала оба инструмента сразу.
+    llm.call(("add_news_channels", {"channels": ["@ru2ch"]}), ("make_news_digest", {})).say(
+        "Добавил канал «Ньюсач/Двач»."
+    )
+    await tg.text("хочу видеть новости из @ru2ch")
+    added, digest = llm.tool_results()
+    assert [c["username"] for c in added["added"]] == ["@ru2ch"]
+    assert digest["status"] == "not_started" and "платная" in digest["note"]
+    await drain(deps)
+    assert digest_llm.requests == []
+
+    # Отдельной просьбой сводка запускается как обычно.
+    llm.call(("make_news_digest", {})).say("Готовлю сводку.")
+    await tg.text("что нового?")
+    assert llm.tool_results()[-1]["status"] == "started"
+    await drain(deps)
+    assert len(digest_llm.requests) == 1
+
+
 async def test_news_can_be_switched_off_by_the_owner(
     deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, llm: FakeLLM, site: FakeChannels,
     digest_llm: FakeDigestLLM, user: User,

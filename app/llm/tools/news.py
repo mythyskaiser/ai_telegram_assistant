@@ -73,6 +73,7 @@ async def add_news_channels(ctx: ToolContext, args: ChannelsArgs) -> dict[str, A
     if failed:
         result["failed"] = failed
     if added:
+        ctx.news_channels_added = True
         result["note"] = (
             "Скажи, какие каналы добавлены (по названиям), и что сводку можно попросить в любой "
             "момент: «что нового?» или команда /news. Саму сводку сейчас не запускай: она "
@@ -107,6 +108,16 @@ async def remove_news_channels(ctx: ToolContext, args: ChannelsArgs) -> dict[str
 )
 async def make_news_digest(ctx: ToolContext, args: NoArgs) -> dict[str, Any]:
     _reader(ctx)
+    if ctx.news_channels_added:
+        # Каналы добавлены в этом же ходе. «Хочу новости из @канала» — ещё не просьба собрать
+        # сводку, а она платная, поэтому следом за добавлением не запускается ни при каких
+        # обстоятельствах: решает не модель, а код.
+        return {
+            "status": "not_started",
+            "note": "Каналы только что добавлены, и сводка сразу после этого не запускается: "
+            "она платная. Скажи, что её можно попросить фразой «что нового?» или кнопкой "
+            "«Сводка сейчас» в /news.",
+        }
     if not await news.list_channels(ctx.session, ctx.user.id):
         raise AssistantError(
             "каналы для новостей не выбраны. Попроси пользователя назвать каналы: @имя или ссылку"

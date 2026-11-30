@@ -6,6 +6,9 @@
 результат: появилось ли событие в нужном календаре, сработает ли будильник в нужное время.
 
     python -m scripts.check_llm
+
+Часть набора — по номерам сценариев: `python -m scripts.check_llm 37 42`. Сценарии внутри
+блока опираются друг на друга, поэтому диапазон стоит начинать со сценария с чистой историей.
 """
 
 from __future__ import annotations
@@ -448,6 +451,8 @@ async def check_channels_added(world: World) -> str | None:
     names = await _news_channels(world)
     if names != ["ru2ch", "toporlive"]:
         return f"каналы в базе: {names}"
+    if world.reply.news_digest:
+        return "вместе с добавлением каналов запущена платная сводка, о которой не просили"
     text = world.reply.text
     return None if "Двач" in text and "Топор" in text else "не назвал добавленные каналы"
 
@@ -691,6 +696,8 @@ SCENARIOS = [
         {"add_news_channels"},
         check_channels_added,
         fresh=True,
+        # Сводку следом за добавлением не запускает сам код, что бы ни вызвала модель.
+        also_ok=frozenset({"make_news_digest"}),
     ),
     # Канал назван только по названию — угадывать @имя нельзя.
     Scenario(
@@ -785,7 +792,8 @@ def seed_google(google: FakeGoogle) -> None:
     )
 
 
-async def run() -> int:
+async def run(first: int, last: int) -> int:
+    """Прогоняет сценарии с номерами от `first` до `last` включительно."""
     try:
         settings = LLMSettings()  # type: ignore[call-arg]
     except ValidationError:
@@ -857,10 +865,11 @@ async def run() -> int:
             world = World(db=db, google=google)
             print(f"Модель: {settings.llm_model} · {settings.llm_base_url}\n")
             for number, scenario in enumerate(SCENARIOS, start=1):
-                failures += not await play(number, scenario, agent, world)
+                if first <= number <= last:
+                    failures += not await play(number, scenario, agent, world)
         await db.dispose()
 
-    total = len(SCENARIOS)
+    total = min(last, len(SCENARIOS)) - first + 1
     print(f"\nИтог: {total - failures} из {total} сценариев пройдено.")
     if world.calls:
         cached = 100 * world.cached_tokens / max(1, world.prompt_tokens)
@@ -922,4 +931,8 @@ async def play(number: int, scenario: Scenario, agent: Agent, world: World) -> b
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(run()))
+    # Без номеров — весь набор; один номер — один сценарий; два — диапазон включительно.
+    numbers = [int(value) for value in sys.argv[1:3]]
+    sys.exit(
+        asyncio.run(run(numbers[0] if numbers else 1, numbers[-1] if numbers else len(SCENARIOS)))
+    )
