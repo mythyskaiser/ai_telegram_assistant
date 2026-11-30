@@ -12,11 +12,11 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import ForceReply, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.bot.formatting import esc
+from app.bot.formatting import esc, plural
 from app.bot.keyboards import BTN_IDEA, BTN_IDEA_OLD
 from app.db.models import Feedback, User
 from app.deps import Deps
-from app.services import feedback, web
+from app.services import activity, feedback, web
 from app.services.feedback import DAILY_LIMIT, FeedbackLimit
 from app.services.news import SOURCE_REQUEST, SOURCE_SCHEDULE
 from app.services.users import tz_of
@@ -170,23 +170,38 @@ async def cmd_ideas(message: Message, deps: Deps, session: AsyncSession, user: U
 
 @router.message(Command("costs"))
 async def cmd_costs(message: Message, deps: Deps, session: AsyncSession) -> None:
-    """Расходы на поиск в интернете и сводки новостей — только для разработчиков."""
+    """Расходы на модели: ответы ассистента, поиск и сводки новостей — только разработчикам."""
     if not _is_admin(message, deps):
         await message.answer("Эта команда доступна только разработчикам бота.")
         return
     now = utcnow()
-    lines = ["💸 <b>Платные запросы</b>", ""]
+    paid = ["<b>Поиск и новости</b>"]
+    answers = ["<b>Ответы ассистента</b>"]
+    total = 0.0
     for title, period in (("За сутки", 1), ("За 30 дней", 30)):
         since = now - dt.timedelta(days=period)
         count, cost = await web.spending(session, since)
         news_count, news_cost = await web.spending(session, since, NEWS_SOURCES)
-        lines.append(
+        paid.append(
             f"{title}: {count} на {cost:.2f} ₽ — поиск в интернете {count - news_count} на "
             f"{cost - news_cost:.2f} ₽, сводки новостей {news_count} на {news_cost:.2f} ₽"
         )
-    lines += [
+        calls, spent = await activity.model_spending(session, since)
+        word = plural(calls, "обращение", "обращения", "обращений")
+        answers.append(f"{title}: {calls} {word} к модели на {spent:.2f} ₽")
+        total = cost + spent  # после цикла здесь остаётся сумма за 30 дней
+    settings = deps.settings
+    lines = [
+        "💸 <b>Расходы на модели</b>",
         "",
-        f"<i>Поиск — модель {esc(deps.settings.web_search_model)}, новости — "
-        f"{esc(deps.settings.news_model)}. Обычные ответы ассистента сюда не входят.</i>",
+        *answers,
+        "",
+        *paid,
+        "",
+        f"<b>Всего за 30 дней: {total:.2f} ₽</b>",
+        "",
+        f"<i>Ответы — модель {esc(settings.llm_model)}, поиск — {esc(settings.web_search_model)}, "
+        f"новости — {esc(settings.news_model)}. Считается по данным провайдера с момента "
+        "обновления бота.</i>",
     ]
     await message.answer("\n".join(lines))

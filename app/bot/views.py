@@ -12,6 +12,7 @@ import logging
 from aiogram.types import InlineKeyboardMarkup
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import features
 from app.bot import formatting as fmt
 from app.bot.keyboards import (
     alarms_keyboard,
@@ -33,7 +34,7 @@ from app.google.calendar import CALENDAR_EMOJI
 from app.services import contacts, dates, facts, habits, lists, news, notes, reminders, web
 from app.services.lists import ListKind
 from app.services.users import now_for, quiet_hours_text, schedule_conflicts, tz_of
-from app.timeutils import day_bounds, fmt_date, fmt_time, tz_offset
+from app.timeutils import day_bounds, fmt_date, fmt_time, tz_offset, utcnow
 
 log = logging.getLogger(__name__)
 
@@ -130,41 +131,47 @@ async def day_overview(
     """Обзор дня: погода, события обоих календарей, важные даты, будильники, дела, привычки."""
     tz = tz_of(user)
     today = now_for(user).date()
+    # Разделы замороженных функций в обзор не попадают.
+    on = features.active_keys(user, utcnow())
     parts = [f"<b>{fmt.esc(heading)} — {fmt.esc(fmt_date(day))}</b>"]
 
-    weather = await weather_block(deps, user, day)
+    weather = await weather_block(deps, user, day) if "weather" in on else None
     if weather:
         parts.append(weather)
-    parts.append(await _events_block(deps, session, user, day, 1))
+    if "calendar" in on:
+        parts.append(await _events_block(deps, session, user, day, 1))
 
-    on_this_day = [
-        entry for entry in await dates.upcoming(session, user.id, today) if entry.when == day
-    ]
-    if on_this_day:
-        parts.append("\n".join(fmt.date_line(entry) for entry in on_this_day))
+    if "dates" in on:
+        upcoming = await dates.upcoming(session, user.id, today)
+        on_this_day = [entry for entry in upcoming if entry.when == day]
+        if on_this_day:
+            parts.append("\n".join(fmt.date_line(entry) for entry in on_this_day))
 
-    alarms = [
-        a
-        for a in await reminders.list_alarms(session, user.id)
-        if a.fire_at.astimezone(tz).date() == day
-    ]
-    if alarms:
-        lines = [f"• {fmt_time(a.fire_at.astimezone(tz))} — {fmt.esc(a.text)}" for a in alarms]
-        parts.append("⏰ <b>Будильники</b>\n" + "\n".join(lines))
+    if "alarms" in on:
+        alarms = [
+            a
+            for a in await reminders.list_alarms(session, user.id)
+            if a.fire_at.astimezone(tz).date() == day
+        ]
+        if alarms:
+            lines = [f"• {fmt_time(a.fire_at.astimezone(tz))} — {fmt.esc(a.text)}" for a in alarms]
+            parts.append("⏰ <b>Будильники</b>\n" + "\n".join(lines))
 
-    todos = _todos_block(await _open_todos(session, user), day)
+    todos = _todos_block(await _open_todos(session, user), day) if "todo" in on else None
     if todos:
         parts.append(todos)
 
-    if day == today:
+    if day == today and "habits" in on:
         states = await habits.states(session, user.id, today)
         if states:
             done = sum(1 for s in states if s.done_today)
             parts.append(f"🔥 Привычки: {done} из {len(states)} — /habits")
 
-    shopping = await lists.get_items(session, user.id, "shopping")
+    shopping = await lists.get_items(session, user.id, "shopping") if "shopping" in on else []
     if shopping:
         parts.append(f"🛒 В списке покупок: {len(shopping)} — /shop")
+    if len(parts) == 1:
+        parts.append("Всё, из чего складывается обзор дня, заморожено. Включить — /features.")
     return "\n\n".join(parts)
 
 
@@ -173,9 +180,10 @@ async def week_overview(deps: Deps, session: AsyncSession, user: User) -> str:
     last = today + dt.timedelta(days=6)
     header = f"<b>🗓 Неделя: {today.strftime('%d.%m')}–{last.strftime('%d.%m')}</b>"
     parts = [header, await _events_block(deps, session, user, today, 7)]
-    soon = await dates.upcoming(session, user.id, today, within_days=6)
-    if soon:
-        parts.append("\n".join(fmt.date_line(entry) for entry in soon))
+    if features.is_on(user, "dates"):
+        soon = await dates.upcoming(session, user.id, today, within_days=6)
+        if soon:
+            parts.append("\n".join(fmt.date_line(entry) for entry in soon))
     parts.append(f"<i>{CALENDAR_LEGEND}</i>")
     return "\n\n".join(parts)
 
@@ -224,12 +232,14 @@ async def morning(deps: Deps, session: AsyncSession, user: User) -> str:
         f"{greeting(now.hour)}{fmt.esc(name)}!",
         await day_overview(deps, session, user, today, heading="Сегодня"),
     ]
-    if user.latitude is None:
+    on = features.active_keys(user, utcnow())
+    if user.latitude is None and "weather" in on:
         parts.append(NO_CITY_HINT)
-    ahead = await _dates_ahead(session, user, today)
+    ahead = await _dates_ahead(session, user, today) if "dates" in on else None
     if ahead:
         parts.append(ahead)
-    if deps.google.configured and await deps.google.account(session, user.id):
+    connected = deps.google.configured and await deps.google.account(session, user.id)
+    if connected and "mail" in on:
         parts.append(await mail_overview(deps, session, user, DIGEST_MAIL_LIMIT))
     return "\n\n".join(parts)
 
@@ -240,11 +250,13 @@ async def morning_reminders(session: AsyncSession, user: User) -> str | None:
     Возвращает None, когда напоминать не о чем.
     """
     today = now_for(user).date()
+    on = features.active_keys(user, utcnow())
     parts = []
-    remind = await dates.to_remind(session, user.id, today)
+    remind = await dates.to_remind(session, user.id, today) if "dates" in on else []
     if remind:
         parts.append("\n".join(fmt.date_line(entry) for entry in remind))
-    due = [t for t in await _open_todos(session, user) if t.due_date and t.due_date <= today]
+    todos = await _open_todos(session, user) if "todo" in on else []
+    due = [t for t in todos if t.due_date and t.due_date <= today]
     if due:
         parts.append("✅ <b>Сроки дел</b>\n" + "\n".join(_todo_line(t, today) for t in due))
     return "\n\n".join(["🔔 <b>Напоминание</b>", *parts]) if parts else None
@@ -258,8 +270,11 @@ async def evening_summary(session: AsyncSession, user: User) -> Screen:
     tz = tz_of(user)
     today = now_for(user).date()
     parts = [f"🌙 <b>Итоги дня — {fmt.esc(fmt_date(today))}</b>"]
+    on = features.active_keys(user, utcnow())
 
-    todos = await lists.get_items(session, user.id, "todo", include_done=True)
+    todos = (
+        await lists.get_items(session, user.id, "todo", include_done=True) if "todo" in on else []
+    )
     done_today = [
         t for t in todos if t.is_done and t.done_at and t.done_at.astimezone(tz).date() == today
     ]
@@ -271,7 +286,7 @@ async def evening_summary(session: AsyncSession, user: User) -> Screen:
     if remaining:
         parts.append(remaining.replace("✅ <b>Дела", "▫️ <b>Осталось", 1))
 
-    states = await habits.states(session, user.id, today)
+    states = await habits.states(session, user.id, today) if "habits" in on else []
     if states:
         done = sum(1 for s in states if s.done_today)
         lines = [fmt.esc(fmt.habit_label(s)) for s in states]
@@ -289,7 +304,8 @@ async def tomorrow_plan(deps: Deps, session: AsyncSession, user: User) -> Screen
     tomorrow = now_for(user).date() + dt.timedelta(days=1)
     text = await day_overview(deps, session, user, tomorrow, heading="📋 Планы на завтра")
     can_plan = (
-        bool(await _open_todos(session, user))
+        features.is_on(user, "plan")
+        and bool(await _open_todos(session, user))
         and deps.google.configured
         and await deps.google.account(session, user.id) is not None
         and len(user.calendars) == 2

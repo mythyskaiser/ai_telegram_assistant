@@ -207,6 +207,12 @@ class Agent:
             # Изменения инструментов фиксируются сразу, чтобы блокировка записи в SQLite
             # не висела всё время следующего запроса к LLM.
             await session.commit()
+            if ctx.features_changed:
+                # Функцию заморозили или вернули прямо в этом ходе: дальше модель работает
+                # уже с новым набором инструментов («включи календарь и покажи завтра»).
+                ctx.features_changed = False
+                allowed = features.allowed_tools(user, utcnow())
+                tools = self._registry.schemas(allowed)
             for item in (assistant, *results):
                 messages.append(item)
                 turn.append(item)
@@ -231,6 +237,7 @@ class Agent:
                 LlmCall(
                     user_id=user.id,
                     model=self._model,
+                    step=step.number,
                     prompt_tokens=step.usage.prompt_tokens,
                     cached_tokens=step.usage.cached_tokens,
                     completion_tokens=step.usage.completion_tokens,
@@ -291,7 +298,15 @@ class Agent:
             except openai.APIConnectionError as exc:
                 raise LLMError("Не удалось связаться с LLM.") from exc
             except openai.APIStatusError as exc:
-                log.error("LLM вернула ошибку %s: %s", exc.status_code, exc.message)
+                # 5xx и 429 — трудности провайдера: о затяжном отказе разработчик узнает
+                # отдельно. Остальные коды значат, что запрос составил неправильно сам бот.
+                provider_trouble = exc.status_code >= 500 or exc.status_code == 429
+                log.log(
+                    logging.WARNING if provider_trouble else logging.ERROR,
+                    "LLM вернула ошибку %s: %s",
+                    exc.status_code,
+                    exc.message,
+                )
                 raise LLMError(f"LLM вернула ошибку {exc.status_code}.") from exc
             if not response.choices:
                 raise LLMError("LLM вернула пустой ответ.")

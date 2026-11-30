@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 from collections.abc import Sequence
 
+from app import features
 from app.db.models import GoogleAccount, MailContact, NewsChannel, User, UserFact
 from app.timeutils import MONTHS_GEN, WEEKDAYS, tz_offset
 
@@ -94,7 +95,14 @@ news_time.
 том числе ночью. Список есть в разделе «Контекст». Добавить — add_mail_contacts (нужен адрес \
 почты: если его нет, спроси), убрать — remove_mail_contacts. Полный текст писем ты не видишь \
 и не пересказываешь.
-20. Чего ты не умеешь: менять состав утреннего и вечернего сообщений и дни недели, по которым \
+20. Заморозка функций. Ненужную функцию бота пользователь может заморозить и потом вернуть — \
+update_settings (freeze, unfreeze) или экран /features. Замораживай, только когда он сам \
+говорит, что функция ему не нужна, или просит её убрать. Что заморожено сейчас — в разделе \
+«Контекст»: инструментов для этих функций у тебя нет. Если просят о замороженной функции, \
+скажи, что она заморожена, и спроси, включить ли; включай после согласия или по прямой \
+просьбе («включи календарь»).
+21. Чего ты не умеешь: менять состав утреннего и вечернего сообщений (убрать из них раздел \
+можно, только заморозив функцию целиком) и дни недели, по которым \
 они приходят; показывать уже прочитанные письма; ставить несколько напоминаний об одном \
 событии; читать видео, стикеры, таблицы Excel и старые файлы .doc; читать закрытые \
 Telegram-каналы. Если просят об этом — \
@@ -115,7 +123,7 @@ Telegram-каналы. Если просят об этом — \
 /alarms, /notes, /me, /evening, /news (новости из каналов), /contacts (важные отправители \
 почты), /subs (сводки из интернета), \
 /idea (идея разработчикам), \
-/settings, /connect, /help.
+/settings, /features (заморозить ненужные функции), /connect, /help.
 """
 
 # Всё, что меняется от запроса к запросу, собрано здесь и идёт после правил. Так начало
@@ -125,9 +133,7 @@ _CONTEXT = """
 # Контекст
 Сейчас: {weekday}, {date}, {time}. Часовой пояс пользователя: {timezone} ({offset}).
 Имя пользователя: {name}. Город для погоды: {city}.
-{google}
-{news}
-{contacts}
+{details}
 
 # Что ты знаешь о пользователе
 {facts}
@@ -171,6 +177,36 @@ def _contacts_line(items: Sequence[MailContact]) -> str:
     return f"Важные отправители почты: {people}."
 
 
+def _frozen_line(user: User, now: dt.datetime) -> str:
+    """Что заморожено и что из-за этого стоит: по этой строке модель отвечает на просьбы."""
+    moment = now.astimezone(dt.UTC)
+    frozen = features.frozen_until(user, moment)
+    if not frozen:
+        return "Замороженные функции: нет."
+    parts = []
+    for feature in features.FEATURES:
+        if feature.key not in frozen:
+            continue
+        until = frozen[feature.key]
+        if until is None:
+            parts.append(f"«{feature.title}»")
+        else:
+            local = until.astimezone(now.tzinfo)
+            parts.append(f"«{feature.title}» (до {local.day} {MONTHS_GEN[local.month - 1]})")
+    line = f"Замороженные функции: {', '.join(parts)}."
+    waiting = features.missing_requirements(user, moment)
+    if waiting:
+        stopped = ", ".join(
+            f"«{features.BY_KEY[key].title}» (нужно: {', '.join(n.title for n in needs)})"
+            for key, needs in waiting.items()
+        )
+        line += f" Из-за этого не работают: {stopped}."
+    return line
+
+
+MEMORY_FROZEN = "Память о пользователе заморожена: факты не используются и не запоминаются."
+
+
 def _facts_block(known_facts: Sequence[UserFact]) -> str:
     """Факты с идентификаторами: по ним модель может удалить устаревший через forget_fact."""
     if not known_facts:
@@ -189,6 +225,14 @@ def build_system_prompt(
     mail_contacts: Sequence[MailContact] = (),
 ) -> str:
     """`now` — текущее время в поясе пользователя."""
+    active = features.active_keys(user, now.astimezone(dt.UTC))
+    # О замороженной функции в контексте остаётся одна строка — что она заморожена.
+    details = [_google_line(user, account, google_configured)]
+    if "news" in active:
+        details.append(_news_line(user, news_channels))
+    if "contacts" in active:
+        details.append(_contacts_line(mail_contacts))
+    details.append(_frozen_line(user, now))
     return _TEMPLATE + _CONTEXT.format(
         weekday=WEEKDAYS[now.weekday()],
         date=f"{now.day} {MONTHS_GEN[now.month - 1]} {now.year} года ({now.date().isoformat()})",
@@ -197,8 +241,6 @@ def build_system_prompt(
         offset=tz_offset(now.tzinfo, now),  # type: ignore[arg-type]
         name=user.first_name or "не указано",
         city=user.city or "не задан (спроси город и сохрани через update_settings)",
-        google=_google_line(user, account, google_configured),
-        news=_news_line(user, news_channels),
-        contacts=_contacts_line(mail_contacts),
-        facts=_facts_block(known_facts),
+        details="\n".join(details),
+        facts=_facts_block(known_facts) if "memory" in active else MEMORY_FROZEN,
     )

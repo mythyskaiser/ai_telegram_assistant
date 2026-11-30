@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -101,17 +101,91 @@ class EveningCb(CallbackData, prefix="ev"):
     action: str  # habits | move | plan
 
 
-def main_menu() -> ReplyKeyboardMarkup:
+class FeatureCb(CallbackData, prefix="ft"):
+    key: str
+    # toggle — нажали в списке; freeze — подтвердили заморозку; need — включить вместе с тем,
+    # без чего функция не работает; on — включить из сообщения «функция заморожена»; back.
+    action: str
+
+
+# Какой функции принадлежит кнопка меню: у замороженной функции кнопка пропадает.
+MENU_FEATURES: dict[str, str] = {
+    BTN_WEEK: "calendar",
+    BTN_MAIL: "mail",
+    BTN_SHOP: "shopping",
+    BTN_TODO: "todo",
+    BTN_ALARMS: "alarms",
+    BTN_HABITS: "habits",
+    BTN_NEWS: "news",
+}
+# Какой функции принадлежат кнопки под сообщениями — по началу их данных.
+CALLBACK_FEATURES: dict[str, str] = {
+    "al": "alarms",
+    "hb": "habits",
+    "dt": "dates",
+    "fa": "memory",
+    "ws": "web",
+    "nw": "news",
+    "mc": "contacts",
+}
+
+
+MENU_BUTTONS = (
+    BTN_TODAY, BTN_WEEK, BTN_MAIL, BTN_SHOP, BTN_TODO, BTN_ALARMS, BTN_HABITS, BTN_NEWS,
+    BTN_SETTINGS, BTN_IDEA,
+)  # fmt: skip
+
+
+def main_menu(active: Collection[str] | None = None) -> ReplyKeyboardMarkup:
+    """Нижнее меню. `active` — включённые функции: кнопки замороженных в меню не попадают."""
+    labels = [
+        label
+        for label in MENU_BUTTONS
+        if active is None or MENU_FEATURES.get(label, "") in ("", *active)
+    ]
+    rows = [labels[index : index + 2] for index in range(0, len(labels), 2)]
     return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text=BTN_TODAY), KeyboardButton(text=BTN_WEEK)],
-            [KeyboardButton(text=BTN_MAIL), KeyboardButton(text=BTN_SHOP)],
-            [KeyboardButton(text=BTN_TODO), KeyboardButton(text=BTN_ALARMS)],
-            [KeyboardButton(text=BTN_HABITS), KeyboardButton(text=BTN_NEWS)],
-            [KeyboardButton(text=BTN_SETTINGS), KeyboardButton(text=BTN_IDEA)],
-        ],
+        keyboard=[[KeyboardButton(text=label) for label in row] for row in rows],
         resize_keyboard=True,
         input_field_placeholder="Спроси или попроси что-нибудь…",
+    )
+
+
+def features_keyboard(states: Sequence[tuple[str, str, str]]) -> InlineKeyboardMarkup:
+    """Кнопка на каждую функцию. `states` — (ключ, значок состояния, название)."""
+    buttons = [
+        InlineKeyboardButton(
+            text=_short(f"{mark} {title}"), callback_data=FeatureCb(key=key, action="toggle").pack()
+        )
+        for key, mark, title in states
+    ]
+    return InlineKeyboardMarkup(
+        inline_keyboard=[buttons[index : index + 2] for index in range(0, len(buttons), 2)]
+    )
+
+
+def feature_choice_keyboard(key: str, action: str, yes: str) -> InlineKeyboardMarkup:
+    """Две кнопки под вопросом о функции: действие и «Назад»."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=yes, callback_data=FeatureCb(key=key, action=action).pack()
+                ),
+                InlineKeyboardButton(
+                    text="Назад", callback_data=FeatureCb(key=key, action="back").pack()
+                ),
+            ]
+        ]
+    )
+
+
+def feature_on_keyboard(key: str, label: str) -> InlineKeyboardMarkup:
+    """Кнопка «Включить» под сообщением о том, что функция заморожена."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=label, callback_data=FeatureCb(key=key, action="on").pack())]
+        ]
     )
 
 

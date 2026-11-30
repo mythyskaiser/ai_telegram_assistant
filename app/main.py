@@ -16,6 +16,7 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramNetworkError, TelegramUnauthorizedError
 from pydantic import ValidationError
 
+from app.alerts import AdminAlerts
 from app.bot.dispatcher import build_dispatcher, set_bot_commands
 from app.channels import ChannelReader
 from app.config import Settings, get_settings
@@ -150,6 +151,7 @@ async def run(settings: Settings | None = None, *, handle_signals: bool = True) 
     web_runner = None
     scheduler = None
     warm_up = None
+    alert_handler: logging.Handler | None = None
     async with httpx.AsyncClient(timeout=20) as http:
         deps = build_deps(settings, bot, db, http)
         try:
@@ -167,7 +169,22 @@ async def run(settings: Settings | None = None, *, handle_signals: bool = True) 
             else:
                 log.warning("GOOGLE_CLIENT_ID не задан: календари и почта отключены")
 
-            if not settings.admin_user_ids:
+            if settings.admin_user_ids:
+                # Ошибки из журнала дополнительно приходят разработчикам в Telegram.
+                deps.alerts = AdminAlerts(
+                    bot,
+                    db,
+                    settings.admin_user_ids,
+                    secrets=[
+                        settings.bot_token.get_secret_value(),
+                        settings.llm_api_key.get_secret_value(),
+                        settings.google_client_secret.get_secret_value(),
+                        settings.token_encryption_key.get_secret_value(),
+                    ],
+                )
+                alert_handler = deps.alerts.handler()
+                logging.getLogger().addHandler(alert_handler)
+            else:
                 log.warning(
                     "ADMIN_USER_IDS не задан: идеи пользователей сохраняются, но никому не "
                     "пересылаются. Свой Telegram ID можно узнать командой /id"
@@ -187,6 +204,8 @@ async def run(settings: Settings | None = None, *, handle_signals: bool = True) 
                 warm_up.cancel()
             for task in list(deps.tasks):
                 task.cancel()  # недособранные сводки новостей при остановке не доделываются
+            if alert_handler is not None:
+                logging.getLogger().removeHandler(alert_handler)
             if scheduler is not None:
                 scheduler.shutdown(wait=False)
             if web_runner is not None:

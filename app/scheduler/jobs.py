@@ -11,6 +11,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import features
 from app.bot import formatting as fmt
 from app.bot import views
 from app.bot.keyboards import fired_alarm_keyboard, habit_reminder_keyboard
@@ -27,10 +28,10 @@ from app.db.models import (
     WebSubscription,
 )
 from app.deps import Deps
-from app.errors import AssistantError
+from app.errors import AssistantError, GoogleApiError
 from app.google.gmail import MAX_EMAILS
 from app.google.oauth import STATE_TTL
-from app.services import actions, contacts, habits, history, lists, reminders, web
+from app.services import actions, activity, contacts, habits, history, lists, reminders, web
 from app.services.users import in_quiet_hours, now_for, tz_of
 from app.timeutils import UTC, fmt_datetime_relative, fmt_time, parse_hhmm, utcnow
 
@@ -95,6 +96,13 @@ async def fire_due_reminders(deps: Deps) -> int:
             user = await session.get(User, reminder.user_id)
             if user is None:
                 reminder.status = "cancelled"
+                await session.commit()
+                continue
+            needed = "calendar" if reminder.kind == "event" else "alarms"
+            if not features.is_on(user, needed, now):
+                # Функция заморожена: напоминание считается пропущенным и не приходит
+                # задним числом, когда её включат. Повторяющееся переходит на следующий раз.
+                reminders.mark_fired(reminder, tz_of(user), now)
                 await session.commit()
                 continue
             try:
@@ -179,12 +187,19 @@ async def scan_calendar_events(deps: Deps) -> int:
             )
         )
         for user in (await session.scalars(stmt)).all():
+            if not features.is_on(user, "calendar"):
+                continue
             try:
                 created += await _scan_user(deps, session, user)
                 await session.commit()
+                deps.service_ok("google")
             except AssistantError as exc:
                 await session.rollback()
                 log.info("календарь пользователя %s недоступен: %s", user.id, exc)
+                if isinstance(exc, GoogleApiError) and exc.status >= 500:
+                    # Сбой на стороне Google, а не у пользователя: о затяжном отказе
+                    # узнают разработчики.
+                    deps.service_failed("google")
             except Exception:
                 await session.rollback()
                 log.exception("ошибка при просмотре календаря пользователя %s", user.id)
@@ -278,6 +293,8 @@ async def remind_habits(deps: Deps) -> int:
                 now_for(user), habit.reminder_time or "", habit.last_reminded
             ):
                 continue
+            if not features.is_on(user, "habits"):
+                continue
             today = now_for(user).date()
             habit.last_reminded = today
             await session.commit()
@@ -325,7 +342,7 @@ async def check_important_mail(deps: Deps) -> int:
             .where(User.mail_alerts_enabled.is_(True))
         )
         for user in (await session.scalars(stmt)).all():
-            if in_quiet_hours(user):
+            if in_quiet_hours(user) or not features.is_on(user, "mail"):
                 continue
             try:
                 sent += await _alert_user_about_mail(deps, session, user)
@@ -396,6 +413,8 @@ async def forward_contact_mail(deps: Deps) -> int:
             .where(User.id.in_(select(MailContact.user_id)))
         )
         for user in (await session.scalars(stmt)).all():
+            if not features.is_on(user, "contacts"):
+                continue
             try:
                 sent += await _forward_letters(deps, session, user)
                 await session.commit()
@@ -448,6 +467,8 @@ async def send_web_subscriptions(deps: Deps) -> int:
             now = now_for(user)
             if not web.is_day_for(item, now.date()) or not _is_due(now, item.time, item.last_sent):
                 continue
+            if not features.is_on(user, "web"):
+                continue
             # Отметка до поиска: при сбое сводка пропускается, а не оплачивается повторно.
             item.last_sent = now.date()
             await session.commit()
@@ -495,6 +516,8 @@ async def send_news_digests(deps: Deps) -> int:
             now = now_for(user)
             if not _is_due(now, user.news_time or "", user.news_last_sent):
                 continue
+            if not features.is_on(user, "news"):
+                continue
             # Отметка до запуска: неудавшаяся сводка в этот день не повторяется и не
             # оплачивается второй раз.
             user.news_last_sent = now.date()
@@ -516,5 +539,7 @@ async def cleanup(deps: Deps) -> None:
         await lists.purge_old_done(session, now - dt.timedelta(days=30))
         await actions.purge_old(session)
         await web.purge_old_log(session, now - dt.timedelta(days=90))
+        keep_from = now - dt.timedelta(days=90)
+        await activity.purge_old(session, keep_from.date(), keep_from)
         await session.execute(delete(OAuthState).where(OAuthState.created_at < now - STATE_TTL))
         await session.commit()

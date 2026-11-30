@@ -358,6 +358,18 @@ async def test_any_time_for_morning_message_and_quiet_hours_warning(
     warning = llm.tool_results()[-1]["warning"]
     assert "утреннее сообщение в 07:30" in warning and "03:00–10:00" in warning
 
+    # О совпадении сказано один раз: при посторонней смене настроек оно не повторяется.
+    llm.call(("update_settings", {"mail_alerts": False})).say("Выключил")
+    await ask(deps, "не пиши мне про письма")
+    assert "warning" not in llm.tool_results()[-1]
+    # А новое совпадение — вечерние итоги тоже попали в тихие часы — называется, и только оно.
+    llm.call(("update_settings", {"evening_time": "04:00"})).say("Предупреждаю")
+    await ask(deps, "итоги дня присылай в 4 утра")
+    warning = llm.tool_results()[-1]["warning"]
+    assert "вечерние итоги в 04:00" in warning and "утреннее сообщение" not in warning
+    llm.call(("update_settings", {"evening_time": "21:00"})).say("Вернул")
+    await ask(deps, "верни итоги на 21:00")
+
     await tg.text("/settings")
     shown = telegram.last_text
     assert "Тихие часы: 03:00–10:00" in shown
@@ -873,4 +885,4 @@ def test_tool_count_and_schema_size() -> None:
     assert len(schemas) == 44
     # Список открывает инструмент чтения: с изменяющим в начале модель делала лишние вызовы.
     assert schemas[0]["function"]["name"] == "get_calendar_events"
-    assert len(json.dumps(schemas, ensure_ascii=False)) < 33_000
+    assert len(json.dumps(schemas, ensure_ascii=False)) < 34_000

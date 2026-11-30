@@ -12,7 +12,8 @@ from typing import Literal, get_args
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.bot import views
+from app import features
+from app.bot import freeze, views
 from app.bot.sending import send_html
 from app.db.models import User
 from app.deps import Deps
@@ -50,10 +51,32 @@ async def send_evening_messages(deps: Deps, session: AsyncSession, user: User) -
     await history.note_bot_message(session, user.id, f"{summary}\n\n{plan}")
 
 
+# Экраны, которые целиком принадлежат одной функции: у замороженной экран не открывается.
+SCREEN_FEATURES = {
+    "week": "calendar",
+    "mail": "mail",
+    "shopping": "shopping",
+    "todo": "todo",
+    "habits": "habits",
+    "dates": "dates",
+    "alarms": "alarms",
+    "notes": "notes",
+    "memory": "memory",
+    "subscriptions": "web",
+    "news": "news",
+    "contacts": "contacts",
+}
+
+
 async def send_screen(deps: Deps, session: AsyncSession, user: User, name: str) -> None:
     """Присылает пользователю экран с этим именем. Неизвестное имя молча пропускается."""
     today = now_for(user).date()
     keyboard = None
+    owner = SCREEN_FEATURES.get(name)
+    if owner is not None and not features.is_on(user, owner):
+        text, markup = freeze.refusal(features.BY_KEY[owner], user)
+        await send_html(deps.bot, user.id, text, markup)
+        return
     if name == "today":
         text = await views.day_overview(deps, session, user, today, heading="📅 Сегодня")
     elif name == "tomorrow":

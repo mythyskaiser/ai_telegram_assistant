@@ -7,13 +7,14 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import features
 from app.bot.formatting import esc
 from app.bot.keyboards import main_menu
 from app.db.models import User
 from app.deps import Deps
 from app.services import history
 from app.services.users import tz_of
-from app.timeutils import tz_offset
+from app.timeutils import tz_offset, utcnow
 
 router = Router(name="start")
 
@@ -73,6 +74,8 @@ HELP = (
     "/connect — подключить Google (календари и почта)\n"
     "/calendars — выбрать рабочий и семейный календари\n"
     "/settings — город, утро и вечер, напоминания, уведомления\n"
+    "/features — заморозить ненужные функции и вернуть их\n"
+    "/debug — показывать, из каких шагов сложился ответ\n"
     "/reset — забыть контекст разговора\n"
     "/idea — предложить идею или сообщить о проблеме разработчикам\n"
     "/disconnect — отключить Google\n\n"
@@ -107,7 +110,8 @@ async def cmd_start(message: Message, deps: Deps, session: AsyncSession, user: U
         )
     lines.append(place)
     lines.append(_schedule_line(user) + "\nВсе возможности — /help")
-    await message.answer("\n\n".join(lines), reply_markup=main_menu())
+    menu = main_menu(features.active_keys(user, utcnow()))
+    await message.answer("\n\n".join(lines), reply_markup=menu)
 
 
 def _schedule_line(user: User) -> str:
@@ -122,9 +126,21 @@ def _schedule_line(user: User) -> str:
     return f"🗓 Буду присылать {', '.join(parts)}. Изменить или отключить — /settings."
 
 
+# Команды, которые видят в справке только разработчики из ADMIN_USER_IDS.
+ADMIN_HELP = (
+    "\n\n<b>Разработчикам</b>\n"
+    "/stats — сколько людей пользуется ботом и какими функциями\n"
+    "/ideas — последние идеи и замечания пользователей\n"
+    "/costs — расходы на поиск в интернете и сводки новостей\n"
+    "/broadcast — оповещение всем пользователям\n"
+    "Об ошибках и простоях модели или Google я пишу сюда сам."
+)
+
+
 @router.message(Command("help"))
-async def cmd_help(message: Message) -> None:
-    await message.answer(HELP, reply_markup=main_menu())
+async def cmd_help(message: Message, deps: Deps, user: User) -> None:
+    text = HELP + (ADMIN_HELP if deps.is_admin(user.id) else "")
+    await message.answer(text, reply_markup=main_menu(features.active_keys(user, utcnow())))
 
 
 @router.message(Command("id"))

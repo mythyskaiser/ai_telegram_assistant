@@ -60,12 +60,15 @@ class User(Base):
     event_reminders_enabled: Mapped[bool] = mapped_column(default=True)
     reminder_lead_minutes: Mapped[int] = mapped_column(default=30)
 
-    # Новости из каналов: время ежедневной сводки (None — только по запросу) и момент
-    # последней сводки, с которого отсчитывается следующая.
+    # Показывать после каждого ответа, из каких шагов он сложился: инструменты, токены, цена.
+    debug_enabled: Mapped[bool] = mapped_column(default=False, server_default=text("0"))
+
     # Функции, которые человек заморозил: {"habits": null, "news": "2026-12-07T00:00:00+00:00"}.
     # Значение — до какого момента; null — пока сам не включит. Данные при этом не удаляются.
     frozen_features: Mapped[dict[str, Any] | None] = mapped_column(JSON)
 
+    # Новости из каналов: время ежедневной сводки (None — только по запросу) и момент
+    # последней сводки, с которого отсчитывается следующая.
     news_time: Mapped[str | None] = mapped_column(String(5))
     news_last_sent: Mapped[dt.date | None] = mapped_column(Date)
     news_last_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
@@ -376,6 +379,8 @@ class LlmCall(Base):
     )
     created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow, index=True)
     model: Mapped[str] = mapped_column(String(128))
+    # Номер обращения внутри одного ответа: по первым шагам считается число ответов.
+    step: Mapped[int] = mapped_column(default=1, server_default=text("1"))
     prompt_tokens: Mapped[int] = mapped_column(default=0)
     cached_tokens: Mapped[int] = mapped_column(default=0)
     completion_tokens: Mapped[int] = mapped_column(default=0)
@@ -383,3 +388,33 @@ class LlmCall(Base):
     cost: Mapped[float | None] = mapped_column()  # в рублях, если провайдер сообщил
     seconds: Mapped[float] = mapped_column(default=0.0)
     tools: Mapped[list[str] | None] = mapped_column(JSON)  # названия выбранных инструментов
+
+
+class Activity(Base):
+    """Счётчик использования: сколько раз за день человек сделал то или иное действие.
+
+    Хранятся только вид действия и его название (команда, инструмент) — без текстов.
+    """
+
+    __tablename__ = "activity"
+    __table_args__ = (UniqueConstraint("user_id", "day", "kind", "name"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    day: Mapped[dt.date] = mapped_column(Date, index=True)
+    kind: Mapped[str] = mapped_column(String(16))  # text|voice|photo|file|command|button|tool
+    name: Mapped[str] = mapped_column(String(64), default="")
+    count: Mapped[int] = mapped_column(default=0)
+
+
+class ErrorLog(Base):
+    """Неожиданная ошибка в работе бота — для счётчика в статистике разработчика."""
+
+    __tablename__ = "error_log"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow, index=True)
+    source: Mapped[str] = mapped_column(String(128))  # где случилось: имя журнала
+    summary: Mapped[str] = mapped_column(Text)  # что случилось, без личных данных и секретов

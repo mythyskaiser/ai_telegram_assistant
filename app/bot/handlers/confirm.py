@@ -1,4 +1,4 @@
-"""Подтверждение действий кнопками: отмена события, план дня, поиск в интернете."""
+"""Подтверждение действий кнопками: отмена события, план дня, поиск, заморозка функций."""
 
 from __future__ import annotations
 
@@ -11,13 +11,15 @@ from aiogram.types import CallbackQuery, Message
 from aiogram.utils.chat_action import ChatActionSender
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import features
+from app.bot import freeze
 from app.bot.formatting import esc, format_web_answer
 from app.bot.keyboards import ConfirmCb
 from app.bot.sending import drop_keyboard, edit_or_ignore
 from app.db.models import PendingAction, User
 from app.deps import Deps
 from app.errors import AssistantError
-from app.services import actions, history, web
+from app.services import actions, freezing, history, web
 from app.services.users import now_for
 
 router = Router(name="confirm")
@@ -189,8 +191,37 @@ async def _web_search(
     )
 
 
+async def _freeze(
+    action: PendingAction, ok: bool, deps: Deps, session: AsyncSession, user: User
+) -> tuple[str, str]:
+    """Заморозка функции, вместе с которой остановятся другие: человек подтвердил кнопкой."""
+    keys: list[str] = action.payload["keys"]
+    titles = freeze.names([features.BY_KEY[key] for key in keys if key in features.BY_KEY])
+    if not ok:
+        return (
+            f"👌 Оставил как есть: {esc(titles)} работает.",
+            f"Пользователь отказался замораживать функции: {titles}. Ничего не изменилось.",
+        )
+    raw_until = action.payload.get("until")
+    until = dt.datetime.fromisoformat(raw_until) if raw_until else None
+    menu_before = freeze.menu_keys(user)
+    outcome = await freezing.apply(session, user, freeze=keys, until=until)
+    await freeze.refresh_menu(deps.bot, user, menu_before)
+    term = freeze.until_label(until, user)
+    also = (
+        f" Вместе с этим остановлено: {freeze.names(outcome.stopped)}." if outcome.stopped else ""
+    )
+    return (
+        f"❄️ Заморожено{f' {term}' if term else ''}: {esc(titles)}.{esc(also)} Данные на месте, "
+        "вернуть — /features.",
+        f"Пользователь подтвердил кнопкой: функции {titles} заморожены"
+        f"{f' {term}' if term else ''}.{also}",
+    )
+
+
 _HANDLERS: dict[str, Callable[..., Awaitable[tuple[str, str]]]] = {
     "delete_event": _delete_event,
     "day_plan": _apply_day_plan,
     "web_search": _web_search,
+    "freeze": _freeze,
 }

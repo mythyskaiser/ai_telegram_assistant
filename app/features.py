@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from app.db.models import User
@@ -23,6 +24,8 @@ class Feature:
     tools: tuple[str, ...] = ()
     # Функции, без которых эта работать не может: заморозили календарь — нет и плана дня.
     requires: tuple[str, ...] = ()
+    # Команды бота, которые открывают экран этой функции и без неё не имеют смысла.
+    commands: tuple[str, ...] = ()
 
 
 FEATURES: tuple[Feature, ...] = (
@@ -37,14 +40,16 @@ FEATURES: tuple[Feature, ...] = (
             "delete_calendar_event",
             "find_free_slots",
         ),
+        commands=("week",),
     ),
-    Feature("mail", "Почта", "📬", ("get_unread_emails",)),
+    Feature("mail", "Почта", "📬", ("get_unread_emails",), commands=("mail",)),
     Feature(
         "contacts",
         "Важные отправители",
         "✉️",
         ("add_mail_contacts", "remove_mail_contacts"),
         requires=("mail",),
+        commands=("contacts",),
     ),
     Feature("weather", "Погода", "🌤", ("get_weather",)),
     Feature(
@@ -57,25 +62,40 @@ FEATURES: tuple[Feature, ...] = (
             "mark_shopping_done",
             "remove_from_shopping_list",
         ),
+        commands=("shop",),
     ),
-    Feature("todo", "Дела", "✅", ("get_todo_list", "add_todo", "mark_todo_done", "remove_todo")),
+    Feature(
+        "todo",
+        "Дела",
+        "✅",
+        ("get_todo_list", "add_todo", "mark_todo_done", "remove_todo"),
+        commands=("todo",),
+    ),
     Feature("plan", "План дня", "🗓", ("propose_day_plan",), requires=("calendar", "todo")),
     Feature(
-        "alarms", "Будильники и напоминания", "⏰", ("set_alarm", "list_alarms", "cancel_alarm")
+        "alarms",
+        "Будильники и напоминания",
+        "⏰",
+        ("set_alarm", "list_alarms", "cancel_alarm"),
+        commands=("alarms",),
     ),
-    Feature("notes", "Заметки", "📝", ("save_note", "find_notes", "delete_note")),
-    Feature("memory", "Память обо мне", "🧠", ("remember_fact", "forget_fact")),
+    Feature(
+        "notes", "Заметки", "📝", ("save_note", "find_notes", "delete_note"), commands=("notes",)
+    ),
+    Feature("memory", "Память обо мне", "🧠", ("remember_fact", "forget_fact"), commands=("me",)),
     Feature(
         "dates",
         "Важные даты",
         "🎂",
         ("add_important_date", "list_important_dates", "delete_important_date"),
+        commands=("dates",),
     ),
     Feature(
         "habits",
         "Привычки",
         "🔥",
         ("start_habit_tracking", "list_habits", "mark_habit_done", "remove_habit"),
+        commands=("habits",),
     ),
     Feature(
         "web",
@@ -87,12 +107,14 @@ FEATURES: tuple[Feature, ...] = (
             "list_web_subscriptions",
             "delete_web_subscription",
         ),
+        commands=("subs",),
     ),
     Feature(
         "news",
         "Новости из каналов",
         "📰",
         ("add_news_channels", "remove_news_channels", "make_news_digest"),
+        commands=("news",),
     ),
 )
 
@@ -103,11 +125,28 @@ ALWAYS_ON_TOOLS: frozenset[str] = frozenset(
 
 BY_KEY: dict[str, Feature] = {feature.key: feature for feature in FEATURES}
 _TOOL_OWNER: dict[str, Feature] = {tool: f for f in FEATURES for tool in f.tools}
+_COMMAND_OWNER: dict[str, Feature] = {name: f for f in FEATURES for name in f.commands}
+_STATS_ALIASES = {"today": "calendar", "tomorrow": "calendar"}
 
 
 def owner_of(tool: str) -> Feature | None:
     """Функция, которой принадлежит инструмент; None — инструмент доступен всегда."""
     return _TOOL_OWNER.get(tool)
+
+
+def owner_of_command(command: str) -> Feature | None:
+    """Функция, экран которой открывает команда («week» → календарь)."""
+    return _COMMAND_OWNER.get(command.lstrip("/").lower())
+
+
+def stats_owner_of_command(command: str) -> Feature | None:
+    """К какой функции отнести команду в статистике.
+
+    Обзор дня (/today, /tomorrow) собран из нескольких функций и работает без календаря,
+    но в статистике считается его использованием: это главный экран с событиями.
+    """
+    name = command.lstrip("/").lower()
+    return owner_of_command(name) or BY_KEY.get(_STATS_ALIASES.get(name, ""))
 
 
 def dependents(key: str) -> list[Feature]:
@@ -163,3 +202,36 @@ def allowed_tools(user: User, now: dt.datetime) -> set[str]:
     """Инструменты, которые модель получает для этого человека."""
     active = active_keys(user, now)
     return set(ALWAYS_ON_TOOLS) | {tool for f in FEATURES if f.key in active for tool in f.tools}
+
+
+def is_on(user: User, key: str, now: dt.datetime | None = None) -> bool:
+    """Работает ли функция у этого человека прямо сейчас."""
+    return key in active_keys(user, now or dt.datetime.now(dt.UTC))
+
+
+def freeze(user: User, keys: Iterable[str], until: dt.datetime | None = None) -> None:
+    """Замораживает функции: они пропадают из меню и сообщений, данные остаются.
+
+    `until` — момент, когда заморозка кончится сама; None — пока человек не включит.
+    """
+    frozen = dict(user.frozen_features or {})
+    for key in keys:
+        if key in BY_KEY:
+            frozen[key] = until.isoformat() if until is not None else None
+    user.frozen_features = frozen  # новый словарь: так ORM видит изменение
+
+
+def unfreeze(user: User, keys: Iterable[str]) -> None:
+    frozen = dict(user.frozen_features or {})
+    for key in keys:
+        frozen.pop(key, None)
+    user.frozen_features = frozen
+
+
+def frozen_until(user: User, now: dt.datetime) -> dict[str, dt.datetime | None]:
+    """Замороженные сейчас функции и до какого момента каждая (None — бессрочно)."""
+    stored = user.frozen_features or {}
+    return {
+        key: dt.datetime.fromisoformat(stored[key]) if stored[key] else None
+        for key in frozen_keys(user, now)
+    }

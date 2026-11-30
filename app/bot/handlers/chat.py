@@ -13,16 +13,20 @@ from aiogram.types import Message
 from aiogram.utils.chat_action import ChatActionSender
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.bot import freeze
 from app.bot.formatting import esc
 from app.bot.handlers.confirm import confirm_by_words
 from app.bot.handlers.feedback import forward_feedback
 from app.bot.news import run_digest
 from app.bot.screens import send_screen
-from app.bot.sending import send_agent_reply
+from app.bot.sending import send_agent_reply, send_html
+from app.bot.trace import format_trace
 from app.db.models import User
 from app.deps import Deps
 from app.errors import LLMError
 from app.files import Attachment
+from app.llm.usage import total_cost
+from app.services import activity
 
 log = logging.getLogger(__name__)
 router = Router(name="chat")
@@ -57,19 +61,34 @@ async def process_text(
         # Короткое «да» или «нет» сразу после вопроса с кнопками — это ответ на него.
         if not attachments and await confirm_by_words(message, text, deps, session, user):
             return
+        menu_before = freeze.menu_keys(user)
         try:
             async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
                 reply = await deps.agent.run(session, user, text, attachments)
         except LLMError as exc:
+            deps.service_failed("llm")
             await message.answer(LLM_DOWN.format(reason=esc(exc)))
             return
+    deps.service_ok("llm")
+    for name in reply.tools_used:
+        await activity.record(session, user.id, deps.stats_day(), "tool", name)
+    spent = total_cost(reply.steps)
     log.info(
-        "пользователь %s: ответ готов за %.1f с, инструменты: %s",
+        "пользователь %s: ответ готов за %.1f с, обращений к модели: %d, токенов запроса: %d "
+        "(из кеша %d), стоимость: %s, инструменты: %s",
         user.id,
         time.monotonic() - started,
+        len(reply.steps),
+        sum(step.usage.prompt_tokens for step in reply.steps),
+        sum(step.usage.cached_tokens for step in reply.steps),
+        f"{spent:.3f} ₽" if spent is not None else "неизвестна",
         ", ".join(reply.tools_used) or "нет",
     )
     await send_agent_reply(message, reply)
+    # Ассистент мог заморозить или вернуть функцию — тогда кнопки меню уже другие.
+    await freeze.refresh_menu(message.bot, user, menu_before)
+    if user.debug_enabled and reply.steps:
+        await send_html(message.bot, message.chat.id, format_trace(reply.steps))
     for screen in reply.screens:
         await send_screen(deps, session, user, screen)
     await forward_feedback(deps, session, user, reply.feedback_ids)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 from collections import defaultdict
 from collections.abc import Coroutine
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ from typing import Any
 import httpx
 from aiogram import Bot
 
+from app.alerts import AdminAlerts
 from app.channels import ChannelReader
 from app.config import Settings
 from app.db.base import Database
@@ -20,6 +22,7 @@ from app.llm.digest import DigestBuilder
 from app.llm.websearch import WebSearch
 from app.stt.transcriber import Transcriber
 from app.telegraph import Telegraph
+from app.timeutils import get_tz, utcnow
 from app.weather import WeatherService
 
 
@@ -38,6 +41,8 @@ class Deps:
     channels: ChannelReader | None = None
     digest: DigestBuilder | None = None
     telegraph: Telegraph | None = None
+    # Сообщения разработчикам о сбоях; None — некому сообщать (тесты, нет разработчиков).
+    alerts: AdminAlerts | None = None
     bot_username: str | None = None
     # Реплики одного пользователя обрабатываются по очереди, чтобы не перемешать историю диалога.
     user_locks: defaultdict[int, asyncio.Lock] = field(
@@ -54,6 +59,19 @@ class Deps:
     def is_admin(self, user_id: int | None) -> bool:
         """Разработчик ли это: ему приходят идеи пользователей и доступны оповещения."""
         return user_id is not None and user_id in self.settings.admin_user_ids
+
+    def stats_day(self) -> dt.date:
+        """Сегодняшняя дата для статистики — в часовом поясе бота по умолчанию."""
+        return utcnow().astimezone(get_tz(self.settings.default_timezone)).date()
+
+    def service_failed(self, service: str) -> None:
+        """Внешний сервис не ответил: затяжной отказ уйдёт разработчикам."""
+        if self.alerts is not None:
+            self.alerts.failure(service)
+
+    def service_ok(self, service: str) -> None:
+        if self.alerts is not None:
+            self.alerts.recovered(service)
 
     def spawn(self, work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
         """Запускает работу в фоне: ответ пользователю её не ждёт."""

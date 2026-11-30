@@ -14,9 +14,11 @@ from app.bot.handlers import (
     broadcast,
     chat,
     confirm,
+    features,
     feedback,
     files,
     google,
+    insight,
     life,
     lists,
     news,
@@ -25,6 +27,7 @@ from app.bot.handlers import (
 )
 from app.bot.middlewares import ContextMiddleware
 from app.deps import Deps
+from app.services import activity
 
 log = logging.getLogger(__name__)
 
@@ -45,6 +48,8 @@ COMMANDS = [
     BotCommand(command="news", description="Новости из каналов"),
     BotCommand(command="subs", description="Сводки из интернета"),
     BotCommand(command="settings", description="Настройки"),
+    BotCommand(command="features", description="Заморозить ненужные функции"),
+    BotCommand(command="debug", description="Показывать, как я отвечал"),
     BotCommand(command="idea", description="Идея для разработчиков"),
     BotCommand(command="connect", description="Подключить Google"),
     BotCommand(command="help", description="Что я умею"),
@@ -63,6 +68,8 @@ _private.include_routers(
     news.router,
     feedback.router,
     broadcast.router,
+    insight.router,
+    features.router,
     google.router,
     settings.router,
     confirm.router,
@@ -81,8 +88,16 @@ def build_dispatcher(deps: Deps) -> Dispatcher:
 
 async def on_error(event: ErrorEvent, bot: Bot) -> bool:
     """Неожиданная ошибка в обработчике: пишем в журнал и честно говорим пользователю."""
-    log.error("ошибка при обработке обновления", exc_info=event.exception)
     update = event.update
+    actor = update.message or update.callback_query
+    user_id = actor.from_user.id if actor is not None and actor.from_user else None
+    # В журнал идёт вид действия, а не текст сообщения: эту запись увидят разработчики.
+    log.error(
+        "ошибка при обработке обновления: пользователь %s, %s",
+        user_id,
+        activity.describe(update),
+        exc_info=event.exception,
+    )
     chat_id = None
     if update.message is not None:
         chat_id = update.message.chat.id

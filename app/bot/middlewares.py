@@ -9,8 +9,9 @@ from typing import Any
 from aiogram import BaseMiddleware
 from aiogram.types import CallbackQuery, Message, TelegramObject, Update
 
+from app.bot import freeze
 from app.deps import Deps
-from app.services import users
+from app.services import activity, users
 
 log = logging.getLogger(__name__)
 
@@ -52,9 +53,18 @@ class ContextMiddleware(BaseMiddleware):
                 username=tg_user.username,
                 default_timezone=self._deps.settings.default_timezone,
             )
+            action = activity.classify(event) if isinstance(event, Update) else None
+            if action is not None:
+                # Только вид действия и название команды или кнопки — без текста сообщения.
+                await activity.record(session, user.id, self._deps.stats_day(), *action)
             await session.commit()
             if created:
                 log.info("новый пользователь %s", tg_user.id)
+            frozen = freeze.blocked(event, user) if isinstance(event, Update) else None
+            if frozen is not None:
+                # Команда или кнопка замороженной функции: объясняем и предлагаем включить.
+                await freeze.refuse(event, frozen, user)
+                return None
             data.update(session=session, user=user, deps=self._deps)
             try:
                 result = await handler(event, data)

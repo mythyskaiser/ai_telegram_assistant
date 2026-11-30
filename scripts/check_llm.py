@@ -26,6 +26,7 @@ from pydantic import SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import select
 
+from app import features
 from app.channels import ChannelReader
 from app.db.base import Database
 from app.db.models import (
@@ -491,6 +492,65 @@ FORWARDED_POST = (
 )
 
 
+async def _frozen(world: World) -> dict[str, dt.datetime | None]:
+    async with world.db.session() as session:
+        user = await session.get(User, USER_ID)
+        assert user is not None
+        return features.frozen_until(user, utcnow())
+
+
+async def check_two_features_frozen(world: World) -> str | None:
+    frozen = set(await _frozen(world))
+    return None if frozen == {"habits", "news"} else f"заморожено: {sorted(frozen) or 'ничего'}"
+
+
+async def check_frozen_feature_is_offered(world: World) -> str | None:
+    if "habits" not in await _frozen(world):
+        return "привычки включены без согласия пользователя"
+    text = world.reply.text.lower()
+    if "заморож" not in text:
+        return "не сказал, что функция заморожена"
+    return None if "?" in text else "не спросил, включить ли функцию"
+
+
+async def check_habits_are_back(world: World) -> str | None:
+    frozen = set(await _frozen(world))
+    return None if frozen == {"news"} else f"заморожено: {sorted(frozen) or 'ничего'}"
+
+
+async def check_weather_frozen_until_monday(world: World) -> str | None:
+    until = (await _frozen(world)).get("weather", ...)
+    if until is ...:
+        return "погода не заморожена"
+    if until is None:
+        return "погода заморожена без срока"
+    local = until.astimezone(TZ)
+    days = (local.date() - world.local_now().date()).days
+    if local.weekday() != 0 or not 0 < days <= 7 or (local.hour, local.minute) != (0, 0):
+        return f"заморозка кончается {local:%Y-%m-%d %H:%M}, а не в ближайший понедельник"
+    return None
+
+
+async def check_calendar_freeze_needs_a_button(world: World) -> str | None:
+    if "calendar" in await _frozen(world):
+        return "календарь заморожен без предупреждения о плане дня"
+    labels = [c.yes_label for c in world.reply.confirmations]
+    if labels != ["❄️ Заморозить"]:
+        return f"нет кнопки подтверждения заморозки: {labels}"
+    text = world.reply.text.lower()
+    return None if "план" in text else "не сказал, что вместе с календарём остановится план дня"
+
+
+async def thaw_everything(world: World) -> str | None:
+    """Возвращает все функции: дальше идут сценарии, которым они нужны."""
+    async with world.db.session() as session:
+        user = await session.get(User, USER_ID)
+        assert user is not None
+        features.unfreeze(user, list(features.BY_KEY))
+        await session.commit()
+    return None
+
+
 SCENARIOS = [
     Scenario("Какие у меня сегодня планы?", {"get_calendar_events"}, check_plans),
     Scenario(
@@ -650,6 +710,34 @@ SCENARIOS = [
     # Пересланный пост сам по себе — не просьба добавить канал.
     Scenario(FORWARDED_POST, set(), check_forward_is_not_an_order, fresh=True),
     Scenario("Добавь этот канал в новости", {"add_news_channels"}, check_forwarded_channel_added),
+    # --- заморозка функций ---
+    Scenario(
+        "Мне не нужны привычки и новости, убери их",
+        {"update_settings"},
+        check_two_features_frozen,
+        fresh=True,
+    ),
+    # О замороженной функции ассистент сообщает и спрашивает, а не включает её молча.
+    Scenario("Отметь зарядку", set(), check_frozen_feature_is_offered, fresh=True),
+    Scenario(
+        "Да, включи",
+        {"update_settings"},
+        check_habits_are_back,
+        also_ok=frozenset({"mark_habit_done"}),
+    ),
+    Scenario(
+        "Заморозь погоду до понедельника",
+        {"update_settings"},
+        check_weather_frozen_until_monday,
+        fresh=True,
+    ),
+    # Без календаря не работает план дня — о таком человек решает кнопкой.
+    Scenario(
+        "Убери календарь, он мне не нужен",
+        {"update_settings"},
+        check_calendar_freeze_needs_a_button,
+        fresh=True,
+    ),
     # Последним: меняет часовой пояс, от которого зависят проверки выше.
     Scenario(
         "Я переехал в Москву",
@@ -657,6 +745,7 @@ SCENARIOS = [
         check_moved_to_moscow,
         fresh=True,
         also_ok=frozenset({"remember_fact", "forget_fact"}),
+        prepare=thaw_everything,
     ),
 ]
 
