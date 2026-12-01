@@ -30,6 +30,7 @@ from . import (  # noqa: F401  isort: skip
     news,
     waiting,
     leisure,
+    rules,
     feedback,
     nutrition,
     friends,

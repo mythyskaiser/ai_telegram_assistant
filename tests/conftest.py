@@ -44,6 +44,7 @@ from app.google.gateway import GoogleGateway
 from app.google.oauth import SCOPES, GoogleOAuth, TokenCipher
 from app.llm.agent import Agent
 from app.llm.digest import DigestBuilder
+from app.llm.matcher import MailMatcher
 from app.llm.tools import registry
 from app.llm.tools.registry import ToolLimits
 from app.llm.websearch import WebSearch
@@ -329,6 +330,26 @@ class FakeLLM:
         ]
 
 
+class FakeMatchLLM:
+    """Подменяет модель, которая сверяет письма с правилами: отвечает заданными совпадениями."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        # {номер условия: номера писем}, считая с единицы, — как их называет модель.
+        self.matches: dict[int, list[int]] = {}
+        self.error: Exception | None = None
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    async def _create(self, **kwargs: Any) -> Any:
+        self.requests.append(copy.deepcopy(kwargs))
+        if self.error is not None:
+            raise self.error
+        found = [{"rule": rule, "emails": emails} for rule, emails in self.matches.items()]
+        content = json.dumps({"matches": found})
+        message = SimpleNamespace(content=content)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=None)
+
+
 class FakeSearch:
     """Подменяет модель с поиском в интернете: отвечает заданным текстом с источниками."""
 
@@ -458,6 +479,11 @@ def digest_llm() -> FakeDigestLLM:
 
 
 @pytest.fixture
+def match_llm() -> FakeMatchLLM:
+    return FakeMatchLLM()
+
+
+@pytest.fixture
 async def deps(
     settings: Settings,
     telegram: FakeTelegram,
@@ -468,6 +494,7 @@ async def deps(
     site: FakeChannels,
     telegraph: FakeTelegraph,
     digest_llm: FakeDigestLLM,
+    match_llm: FakeMatchLLM,
 ) -> AsyncIterator[Deps]:
     """Зависимости приложения с подменёнными внешними сервисами.
 
@@ -515,6 +542,7 @@ async def deps(
         web=WebSearch(search, model="perplexity/sonar"),  # type: ignore[arg-type]
         channels=reader,
         digest=DigestBuilder(digest_llm, model="news-model"),  # type: ignore[arg-type]
+        matcher=MailMatcher(match_llm, model="match-model"),  # type: ignore[arg-type]
         telegraph=Telegraph(http),
     )  # fmt: skip
     if _SHARED_DEPS is None:

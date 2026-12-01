@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import features
 from app.bot import formatting as fmt
 from app.bot import nag, views, weekly
+from app.bot import rules as rules_view
 from app.bot import waiting as waiting_view
 from app.bot.keyboards import (
     fired_alarm_keyboard,
@@ -29,6 +30,7 @@ from app.db.models import (
     MailContact,
     OAuthState,
     Reminder,
+    Rule,
     User,
     Waiting,
     WebSubscription,
@@ -47,6 +49,7 @@ from app.services import (
     lists,
     nagging,
     reminders,
+    rules,
     waiting,
     web,
 )
@@ -78,6 +81,10 @@ def build_scheduler(deps: Deps) -> AsyncIOScheduler:
     scheduler.add_job(send_evening, "cron", second=30, args=[deps], id="evening")
     scheduler.add_job(remind_habits, "cron", second=40, args=[deps], id="habits")
     scheduler.add_job(remind_waitings, "cron", second=45, args=[deps], id="waitings")
+    scheduler.add_job(run_rules, "cron", second=15, args=[deps], id="rules")
+    scheduler.add_job(
+        check_slow_rules, "cron", minute="*/5", second=25, args=[deps], id="rules_mail"
+    )
     scheduler.add_job(
         check_important_mail, "cron", minute="*/15", second=50, args=[deps], id="mail_alerts"
     )
@@ -386,6 +393,95 @@ async def remind_waitings(deps: Deps) -> int:
                 log.warning("не удалось напомнить об ожидании %s: %s", item.id, exc)
             await session.commit()
     return sent
+
+
+# --- правила «когда X — сделай Y» ---
+
+
+async def run_rules(deps: Deps) -> int:
+    """Проверяет правила о делах, событиях и днях. Возвращает число сработавших и снятых."""
+    changed = 0
+    async with deps.db.session() as session:
+        triggers = (rules.TODO, rules.EVENT, rules.DATE)
+        ids = [rule.id for rule in await rules.list_active(session, triggers=triggers)]
+        for rule_id in ids:
+            rule = await session.get(Rule, rule_id)
+            if rule is None or rule.status != rules.ACTIVE:
+                continue
+            user = await session.get(User, rule.user_id)
+            if user is None or not features.is_on(user, "rules"):
+                continue
+            try:
+                changed += await rules_view.check(deps, session, user, rule)
+                await session.commit()
+            except TelegramForbiddenError:
+                # Человек остановил бота: сообщать о правиле некому.
+                await session.rollback()
+                await _drop_rule(session, rule_id)
+            except (AssistantError, TelegramAPIError) as exc:
+                # Действия откатываются вместе с отчётом: правило сработает при следующей проверке.
+                await session.rollback()
+                log.info("правило %s пока не проверить: %s", rule_id, exc)
+            except Exception:
+                await session.rollback()
+                log.exception("ошибка при проверке правила %s", rule_id)
+    return changed
+
+
+async def _drop_rule(session: AsyncSession, rule_id: int) -> None:
+    rule = await session.get(Rule, rule_id)
+    if rule is not None:
+        rules.cancel(rule)
+        await session.commit()
+
+
+async def check_slow_rules(deps: Deps) -> int:
+    """Сверяет правила о письмах с новой почтой, а правила о событиях — с календарём.
+
+    Письмо может прийти и ночью: действие выполняется сразу, сообщение приходит без звука.
+    Возвращает число срабатываний правил о письмах.
+    """
+    if not deps.google.configured:
+        return 0
+    fired = 0
+    async with deps.db.session() as session:
+        by_user: dict[int, list[int]] = {}
+        for rule in await rules.list_active(session, triggers=(rules.MAIL, rules.EVENT)):
+            by_user.setdefault(rule.user_id, []).append(rule.id)
+        for user_id, rule_ids in by_user.items():
+            user = await session.get(User, user_id)
+            if user is None or not features.is_on(user, "rules"):
+                continue
+            try:
+                fired += await _check_user_rules(deps, session, user, rule_ids)
+                await session.commit()
+            except TelegramForbiddenError:
+                await session.rollback()
+            except (AssistantError, TelegramAPIError) as exc:
+                await session.rollback()
+                log.info("правила пользователя %s пока не проверить: %s", user_id, exc)
+            except Exception:
+                await session.rollback()
+                log.exception("ошибка при проверке правил пользователя %s", user_id)
+    return fired
+
+
+async def _check_user_rules(
+    deps: Deps, session: AsyncSession, user: User, rule_ids: list[int]
+) -> int:
+    loaded = [await session.get(Rule, rule_id) for rule_id in rule_ids]
+    mine = [rule for rule in loaded if rule is not None and rule.status == rules.ACTIVE]
+    now = utcnow()
+    for rule in mine:
+        if rule.trigger != rules.EVENT:
+            continue
+        # Событие могли перенести или удалить: правило идёт за ним или отменяется.
+        with contextlib.suppress(AssistantError):
+            await rules_view.sync_event(deps, session, user, rule, now)
+    mail_rules = [rule for rule in mine if rule.trigger == rules.MAIL]
+    if not mail_rules or not features.is_on(user, "mail"):
+        return 0
+    return await rules_view.check_mail(deps, session, user, mail_rules)
 
 
 # --- важные письма ---

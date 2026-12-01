@@ -26,6 +26,7 @@ from app.google.gateway import GoogleGateway
 from app.google.oauth import GoogleOAuth, TokenCipher
 from app.llm.agent import Agent, create_llm_client
 from app.llm.digest import DigestBuilder
+from app.llm.matcher import MailMatcher
 from app.llm.tier import ServiceTier
 from app.llm.tools import registry
 from app.llm.tools.registry import ToolLimits
@@ -97,6 +98,7 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         if settings.web_search_enabled
         else None,
         channels=channels,
+        matcher=MailMatcher(client, model=settings.llm_model, service_tier=tier),
         digest=DigestBuilder(
             client, model=settings.news_model, timeout=settings.news_timeout, service_tier=tier
         )

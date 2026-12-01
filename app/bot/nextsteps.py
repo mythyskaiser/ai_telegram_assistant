@@ -21,7 +21,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import features
-from app.bot.keyboards import NewsCb, NextCb
+from app.bot.keyboards import NewsCb, NextCb, RuleCb
 from app.db.models import User
 from app.deps import Deps
 from app.llm import routing
@@ -168,6 +168,16 @@ async def suggest(deps: Deps, session: AsyncSession, user: User, reply: AgentRep
         steps.append(_screen("waiting", "⏳ Жду ответа"))
     if names & {"add_leisure", "close_leisure"}:
         steps.append(_screen("leisure", "🛋 Весь список"))
+    for call in calls:
+        if call.name == "create_rule" and call.result.get("ask"):
+            # Правило о письме: человек выбирает, сработать один раз или каждый раз.
+            rule_id = int(call.result["rule"]["id"])
+            steps += [
+                Step("rule_once", "Один раз", RuleCb(action="once", rule_id=rule_id).pack()),
+                Step("rule_always", "Каждый раз", RuleCb(action="always", rule_id=rule_id).pack()),
+            ]
+    if names & {"create_rule", "delete_rule"}:
+        steps.append(_screen("rules", "⚡ Правила"))
     if any(call.name == "add_news_channels" and call.result.get("added") for call in calls):
         steps.append(Step("digest_now", "📰 Сводка сейчас", NewsCb(action="digest").pack()))
     if "create_web_subscription" in names:

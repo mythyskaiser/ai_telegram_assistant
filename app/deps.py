@@ -19,6 +19,7 @@ from app.db.base import Database
 from app.google.gateway import GoogleGateway
 from app.llm.agent import Agent
 from app.llm.digest import DigestBuilder
+from app.llm.matcher import MailMatcher
 from app.llm.websearch import WebSearch
 from app.stt.transcriber import Transcriber
 from app.telegraph import Telegraph
@@ -41,6 +42,8 @@ class Deps:
     channels: ChannelReader | None = None
     digest: DigestBuilder | None = None
     telegraph: Telegraph | None = None
+    # Сверка новых писем с правилами «когда придёт письмо о…»; None — правила о письмах молчат.
+    matcher: MailMatcher | None = None
     # Сообщения разработчикам о сбоях; None — некому сообщать (тесты, нет разработчиков).
     alerts: AdminAlerts | None = None
     bot_username: str | None = None

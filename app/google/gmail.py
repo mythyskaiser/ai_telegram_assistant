@@ -95,10 +95,20 @@ class GmailService:
 
         `query` — дополнительное условие в синтаксисе поиска Gmail, например `from:bank`.
         """
-        limit = max(1, min(limit, MAX_EMAILS))
         search = "in:inbox is:unread"
         if query and query.strip():
             search = f"{search} {query.strip()}"
+        return await self._search(search, limit)
+
+    async def recent(self, limit: int = 10) -> list[EmailMeta]:
+        """Последние письма во входящих за два дня, от новых к старым, — и прочитанные тоже.
+
+        Нужны правилам «когда придёт письмо…»: человек мог открыть письмо раньше проверки.
+        """
+        return await self._search("in:inbox newer_than:2d", limit)
+
+    async def _search(self, search: str, limit: int) -> list[EmailMeta]:
+        limit = max(1, min(limit, MAX_EMAILS))
         listing = await self._client.get(
             f"{API}/messages", params={"q": search, "maxResults": limit}
         )

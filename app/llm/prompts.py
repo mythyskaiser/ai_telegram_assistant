@@ -26,6 +26,7 @@ from app.db.models import (
     LeisureItem,
     MailContact,
     NewsChannel,
+    Rule,
     User,
     UserFact,
     Waiting,
@@ -137,7 +138,12 @@ update_settings (freeze, unfreeze) или экран /features. Заморажи
 я ем», «веди мой вес») — это и есть согласие, сразу включи его через update_settings \
 (unfreeze: calories) и выполни просьбу; на простой вопрос о калорийности просто ответь \
 примерно — дневник без просьбы не включай, упомянуть о нём можно одной фразой.
-22. Чего ты не умеешь: менять состав утреннего и вечернего сообщений (убрать из них раздел \
+22. Сделать потом, когда что-то случится. Пользователь просит сделать что-то не сейчас, а по \
+условию — «когда придёт письмо, что заказ готов…», «когда сдам отчёт…», «когда закончится \
+встреча…», «когда наступит понедельник…» — это правило: create_rule, и сейчас ничего не добавляй. \
+«Когда будет свободное время» — add_leisure. Просьба с часом («напомни в 18:00», «завтра в 9») — \
+по-прежнему set_alarm.
+23. Чего ты не умеешь: менять состав утреннего и вечернего сообщений (убрать из них раздел \
 можно, только заморозив функцию целиком) и дни недели, по которым \
 они приходят; показывать уже прочитанные письма; ставить несколько напоминаний об одном \
 событии; читать видео, стикеры, таблицы Excel и старые файлы .doc; читать закрытые \
@@ -269,6 +275,8 @@ def _facts_block(known_facts: Sequence[UserFact]) -> str:
     return "\n".join(f"[{fact.id}] {fact.text}" for fact in known_facts)
 
 
+# Сколько знаков от каждого правила попадает в контекст.
+RULE_IN_CONTEXT = 160
 # Сколько занятий «на свободное время» попадает в контекст; остальные — через list_leisure.
 LEISURE_IN_CONTEXT = 15
 
@@ -296,6 +304,7 @@ def build_context(
     friends: Sequence[User] = (),
     waitings: Sequence[Waiting] = (),
     leisure_items: Sequence[LeisureItem] = (),
+    rules: Sequence[Rule] = (),
 ) -> str:
     """Сообщение «Контекст» для этого запроса. `now` — текущее время в поясе пользователя."""
     active = features.active_keys(user, now.astimezone(dt.UTC))
@@ -328,6 +337,10 @@ def build_context(
         details.append(f"Пользователь ждёт ответа (update_waiting): {listed}.")
     if "leisure" in active and leisure_items:
         details.append(_leisure_line(leisure_items))
+    if "rules" in active and rules:
+        # С id прямо в контексте «удали правило про заказ» выполняется одним вызовом.
+        listed = "; ".join(f"[{rule.id}] {rule.summary[:RULE_IN_CONTEXT]}" for rule in rules)
+        details.append(f"Правила пользователя (delete_rule): {listed}.")
     return _CONTEXT.format(
         weekday=WEEKDAYS[now.weekday()],
         date=f"{now.day} {MONTHS_GEN[now.month - 1]} {now.year} года ({now.date().isoformat()})",

@@ -36,7 +36,7 @@ from app.llm.tools.registry import (
     ToolRegistry,
 )
 from app.llm.usage import Step, ToolTrace, read_usage, readable_json, shorten
-from app.services import contacts, facts, friends, history, leisure, news, waiting
+from app.services import contacts, facts, friends, history, leisure, news, rules, waiting
 from app.services.users import now_for
 from app.timeutils import utcnow
 from app.weather import WeatherService
@@ -210,6 +210,7 @@ class Agent:
             friends=await friends.list_friends(session, user.id),
             waitings=await waiting.list_open(session, user.id),
             leisure_items=await leisure.list_open(session, user.id),
+            rules=await rules.list_active(session, user.id),
         )
         past = await history.load(
             session,

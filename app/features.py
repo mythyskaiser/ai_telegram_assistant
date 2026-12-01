@@ -135,6 +135,13 @@ FEATURES: tuple[Feature, ...] = (
         commands=("freetime",),
     ),
     Feature(
+        "rules",
+        "Правила «когда — сделай»",
+        "⚡",
+        ("create_rule", "list_rules", "delete_rule"),
+        commands=("rules",),
+    ),
+    Feature(
         "friends",
         "Друзья и общее время",
         "🤝",

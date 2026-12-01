@@ -159,6 +159,15 @@ class WaitCb(CallbackData, prefix="wt"):
     screen: bool = False  # нажато на экране со списком: его нужно обновить на месте
 
 
+class RuleCb(CallbackData, prefix="rl"):
+    """Кнопка под сообщением о правиле или на экране со списком правил."""
+
+    # once, always — ответ на вопрос «один раз или каждый раз?»; del — удалить правило;
+    # screen_del — удалить на экране со списком и показать его заново.
+    action: str
+    rule_id: int
+
+
 class LeisureCb(CallbackData, prefix="ls"):
     """Кнопка на экране «На свободное время»."""
 

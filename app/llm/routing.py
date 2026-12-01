@@ -42,6 +42,7 @@ READ_TOOLS: frozenset[str] = frozenset(
         "search_web",
         "list_waiting",
         "list_leisure",
+        "list_rules",
     }
 )
 
@@ -56,6 +57,8 @@ CAREFUL_TOOLS: frozenset[str] = frozenset(
         "send_feedback",
         "create_web_subscription",
         "forget_conversation",
+        # Правило работает без присмотра: условие и действия должны быть поняты точно.
+        "create_rule",
     }
 )
 

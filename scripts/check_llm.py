@@ -45,6 +45,8 @@ from app.db.models import (
     NewsChannel,
     PendingAction,
     Reminder,
+    Rule,
+    TodoItem,
     User,
     Waiting,
     WebSubscription,
@@ -52,8 +54,10 @@ from app.db.models import (
 from app.errors import LLMError
 from app.files import Attachment
 from app.google.gateway import GoogleGateway
+from app.google.gmail import EmailMeta
 from app.google.oauth import SCOPES, GoogleOAuth, TokenCipher
 from app.llm.agent import Agent, AgentReply, create_llm_client
+from app.llm.matcher import MailMatcher
 from app.llm.tier import ServiceTier
 from app.llm.tools import registry
 from app.services import (
@@ -112,6 +116,8 @@ class World:
     one_request: int = 0  # ответов, написанных сразу вместе с действием
     repeated: int = 0  # запросов, отправленных повторно из-за молчания модели
     started: dt.datetime = field(default_factory=utcnow)
+    # Настоящая модель для сверки писем с правилами «когда придёт письмо о…».
+    matcher: MailMatcher | None = None
 
     def local_now(self) -> dt.datetime:
         return utcnow().astimezone(TZ)
@@ -1015,6 +1021,108 @@ async def check_film_watched(world: World) -> str | None:
     return None if states == {True: "done", False: "open"} else f"состояния: {states}"
 
 
+async def _rules(world: World) -> list[Rule]:
+    async with world.db.session() as session:
+        stmt = select(Rule).where(Rule.user_id == USER_ID).order_by(Rule.id)
+        return list((await session.scalars(stmt)).all())
+
+
+def _mail(subject: str, snippet: str, sender: str = "Магазин") -> EmailMeta:
+    return EmailMeta(
+        id=subject, sender_name=sender, sender_email="x@example.com", subject=subject,
+        date=utcnow(), snippet=snippet,
+    )  # fmt: skip
+
+
+async def check_order_rule(world: World) -> str | None:
+    """Пример из задания: письмо «заказ готов» → дело и напоминание после рабочих встреч."""
+    items = await _rules(world)
+    if len(items) != 1:
+        return f"правил: {len(items)}"
+    rule = items[0]
+    if rule.trigger != "mail" or "заказ" not in (rule.condition or "").lower():
+        return f"условие: {rule.trigger}, «{rule.condition}»"
+    kinds = {a["kind"]: a for a in rule.actions}
+    if set(kinds) != {"add_todo", "remind"} or "забрать" not in kinds["add_todo"]["text"].lower():
+        return f"действия: {rule.actions}"
+    if kinds["remind"].get("when") != "after_work_events":
+        return f"напоминание не после рабочих встреч: {kinds['remind']}"
+    if "раз" not in world.reply.text.lower():
+        return "не спросил, один раз или каждый раз"
+    # Сверка по смыслу настоящей моделью: готовый заказ подходит, реклама и «оформлен» — нет.
+    assert world.matcher is not None
+    letters = [
+        _mail("Скидки до 50% на новый заказ", "Только сегодня: успейте заказать со скидкой"),
+        _mail("Заказ №4815 прибыл в пункт выдачи", "Здравствуйте! Заказ можно забрать до 10-го"),
+        _mail("Заказ №4816 оформлен", "Спасибо за покупку. Мы сообщим, когда отправим заказ"),
+        _mail("Счёт за ноябрь", "К оплате 1 250 ₽ до 10 декабря", sender="Провайдер"),
+    ]
+    found = await world.matcher.match([rule.condition or ""], letters)
+    return None if found == {0: [1]} else f"сверка писем по смыслу: {found}"
+
+
+async def check_bill_rule_repeats(world: World) -> str | None:
+    rule = (await _rules(world))[-1]
+    ok = rule.trigger == "mail" and rule.repeat == "always" and "сч" in (rule.condition or "")
+    if not ok or [a["kind"] for a in rule.actions] != ["add_todo"]:
+        return f"правило: {rule.trigger}, {rule.repeat}, «{rule.condition}», {rule.actions}"
+    assert world.matcher is not None
+    letters = [
+        _mail("Счёт за ноябрь", "К оплате 1 250 ₽ до 10 декабря", sender="Провайдер"),
+        _mail("Как мы считаем бонусы", "Рассказываем о новой программе лояльности"),
+    ]
+    found = await world.matcher.match([rule.condition or ""], letters)
+    return None if found == {0: [0]} else f"сверка писем по смыслу: {found}"
+
+
+async def a_todo_to_watch(world: World) -> None:
+    async with world.db.session() as session:
+        session.add(TodoItem(user_id=USER_ID, title="Сдать квартальный отчёт"))
+        await session.commit()
+
+
+async def check_todo_rule(world: World) -> str | None:
+    rule = (await _rules(world))[-1]
+    async with world.db.session() as session:
+        todo = await session.get(TodoItem, rule.todo_id) if rule.todo_id else None
+    if rule.trigger != "todo" or todo is None or "квартальный" not in todo.title:
+        return f"правило: {rule.trigger}, дело {rule.todo_id}"
+    kinds = [a["kind"] for a in rule.actions]
+    return None if kinds == ["remind"] and "мам" in rule.actions[0]["text"].lower() else str(kinds)
+
+
+async def a_haircut_tomorrow(world: World) -> None:
+    zone = await _zone(world)
+    start = (utcnow().astimezone(zone) + dt.timedelta(days=1)).replace(
+        hour=12, minute=0, second=0, microsecond=0
+    )
+    world.google.add_event("family@group", "Стрижка", start, start + dt.timedelta(hours=1))
+
+
+async def check_event_rule(world: World) -> str | None:
+    rule = (await _rules(world))[-1]
+    if rule.trigger != "event" or rule.event_title != "Стрижка":
+        return f"правило: {rule.trigger}, событие «{rule.event_title}»"
+    return None if [a["kind"] for a in rule.actions] == ["add_todo"] else str(rule.actions)
+
+
+async def check_date_rule(world: World) -> str | None:
+    rule = (await _rules(world))[-1]
+    zone = await _zone(world)
+    today = utcnow().astimezone(zone).date()
+    monday = today + dt.timedelta(days=(7 - today.weekday()) % 7 or 7)
+    when = rule.fire_at.astimezone(zone) if rule.fire_at else None
+    if rule.trigger != "date" or when is None or when.date() != monday:
+        return f"правило: {rule.trigger}, срок {when}, ждали {monday}"
+    kinds = [a["kind"] for a in rule.actions]
+    return None if kinds == ["add_shopping"] else f"действия: {rule.actions}"
+
+
+async def check_bill_rule_deleted(world: World) -> str | None:
+    states = {("сч" in (r.condition or "")): r.status for r in await _rules(world) if r.condition}
+    return None if states.get(True) == "cancelled" else f"состояния правил: {states}"
+
+
 async def offer_a_plan(world: World) -> None:
     """Ассистент уже предложил расписание и спросил, записывать ли: дальше человек согласится."""
     zone = await _zone(world)
@@ -1439,6 +1547,41 @@ SCENARIOS = [
     ),
     Scenario("Что у меня отложено на свободное время?", set(), check_all_leisure_named, fresh=True),
     Scenario("Дюну посмотрел", {"close_leisure"}, check_film_watched, fresh=True),
+    # Правила «когда X — сделай Y»: четыре вида условий, вопрос о повторе, удаление словами.
+    Scenario(
+        "Когда придёт письмо, что заказ готов, добавь «забрать заказ» в дела и напомни после "
+        "последней рабочей встречи",
+        {"create_rule"},
+        check_order_rule,
+        fresh=True,
+    ),
+    Scenario(
+        "Каждый раз, когда приходит письмо со счётом на оплату, добавляй в дела «оплатить счёт»",
+        {"create_rule"},
+        check_bill_rule_repeats,
+        fresh=True,
+    ),
+    Scenario(
+        "Когда сдам квартальный отчёт, напомни позвонить маме",
+        {"create_rule"},
+        check_todo_rule,
+        fresh=True,
+        prepare=a_todo_to_watch,
+    ),
+    Scenario(
+        "Когда закончится завтрашняя стрижка, добавь в дела «записаться на следующую стрижку»",
+        {"create_rule"},
+        check_event_rule,
+        fresh=True,
+        prepare=a_haircut_tomorrow,
+    ),
+    Scenario(
+        "Когда наступит следующий понедельник, добавь в покупки корм для кота",
+        {"create_rule"},
+        check_date_rule,
+        fresh=True,
+    ),
+    Scenario("Удали правило про счета", {"delete_rule"}, check_bill_rule_deleted, fresh=True),
     # Согласие на предложенное расписание: несколько шагов, и ответ должен подытожить все,
     # а не только последний (так было с «ответом вместе с действием» в первой версии).
     Scenario(
@@ -1591,6 +1734,15 @@ async def run(first: int, last: int) -> int:
                 await session.commit()
 
             world = World(db=db, google=google)
+            world.matcher = MailMatcher(
+                create_llm_client(
+                    base_url=settings.llm_base_url,
+                    api_key=settings.llm_api_key.get_secret_value(),
+                    timeout=settings.llm_timeout,
+                ),
+                model=settings.llm_model,
+                service_tier=ServiceTier(settings.llm_service_tier),
+            )
             strong = settings.llm_strong_model
             print(
                 f"Модель: {settings.llm_model}"

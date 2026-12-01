@@ -328,6 +328,41 @@ class Waiting(Base):
     closed_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
 
 
+class Rule(Base):
+    """Правило «когда X — сделай Y»: бот сам выполняет действия, когда наступает условие."""
+
+    __tablename__ = "rules"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    # Правило одной фразой — так его видит человек в списке и в сообщении о срабатывании.
+    summary: Mapped[str] = mapped_column(String(500))
+    # mail — пришло письмо, todo — сделано дело, event — закончилось событие, date — настал день.
+    trigger: Mapped[str] = mapped_column(String(16))
+    # once — сработает один раз; always — каждый раз (бывает только у правил о письмах).
+    repeat: Mapped[str] = mapped_column(String(8), default="once", server_default="once")
+    # О чём должно быть письмо, по смыслу: «заказ готов к выдаче».
+    condition: Mapped[str | None] = mapped_column(String(300))
+    todo_id: Mapped[int | None] = mapped_column()
+    calendar: Mapped[str | None] = mapped_column(String(16))
+    event_id: Mapped[str | None] = mapped_column(String(255))
+    event_title: Mapped[str | None] = mapped_column(String(255))
+    # Конец события на момент последней сверки с календарём: перенесли — правило идёт следом.
+    event_end: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
+    fire_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
+    # Что сделать: список словарей {kind, text, when, time, delay_minutes}.
+    actions: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(16), default="active", server_default="active")
+    # Письма новее этой отметки правило ещё не видело.
+    mail_cursor: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
+    fired_count: Mapped[int] = mapped_column(default=0, server_default="0")
+    last_fired_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
+    closed_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
+
+
 class LeisureItem(Base):
     """Занятие «на свободное время»: бот о нём не напоминает, а называет по вопросу."""
 

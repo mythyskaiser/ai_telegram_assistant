@@ -17,7 +17,7 @@ from app.timeutils import utcnow
 MenuKey = Literal[
     "today", "week", "mail", "shopping", "todo", "alarms", "habits", "news", "settings", "idea",
     "tomorrow", "evening", "summary", "notes", "dates", "memory", "contacts", "subscriptions",
-    "features", "food", "friends", "waiting", "leisure",
+    "features", "food", "friends", "waiting", "leisure", "rules",
 ]  # fmt: skip
 _KEYS = ", ".join(f"{button.key} — {button.title}" for button in menu.BUTTONS)
 
