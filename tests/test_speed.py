@@ -410,6 +410,37 @@ async def test_second_request_is_made_whenever_there_is_something_to_add(
     assert reply.text == "Записал." and not reply.steps[0].answered_with_action
 
 
+async def test_request_done_in_several_steps_is_summed_up_by_the_model(
+    deps: Deps, user: User, llm: FakeLLM, quick: None
+) -> None:
+    # Два действия подряд: последнее помечено как конец и несёт свой ответ. Он описывает
+    # только последний шаг, поэтому итог всей просьбы пишет модель, видя всё сделанное.
+    llm.call(("add_todo", {"items": [{"title": "подарок"}], "finished": False, "reply": ""}))
+    llm.call(("mark_todo_done", {"names": ["подарок"], "finished": True, "reply": "Отметил."}))
+    llm.say("Добавил дело «Подарок» и отметил его выполненным.")
+    reply = await ask(deps, user, "добавь дело и сразу отметь")
+    assert reply.text == "Добавил дело «Подарок» и отметил его выполненным."
+    assert len(llm.requests) == 3 and not any(s.answered_with_action for s in reply.steps)
+
+    # Сначала чтение, потом действие: о прочитанном человек тоже мог спрашивать.
+    llm.call(("get_shopping_list", {})).call(milk(finished=True, reply="Добавил молоко."))
+    llm.say("Список был пуст, добавил молоко.")
+    reply = await ask(deps, user, "что в списке? и добавь молоко")
+    assert reply.text == "Список был пуст, добавил молоко." and len(llm.requests) == 6
+
+
+async def test_handed_over_step_still_counts_as_the_first_one(
+    deps: Deps, user: User, llm: FakeLLM, quick: None, strong: None
+) -> None:
+    # Предложение основной модели не выполнялось, так что шаг старшей — первый в ходе.
+    both = [milk(finished=True, reply="Добавил молоко."),
+            alarm_in(user, 3, finished=True, reply="Напомню про паспорт.")]  # fmt: skip
+    llm.call(*both).call(*both)
+    reply = await ask(deps, user, "добавь молоко и напомни про паспорт")
+    assert reply.text == "Добавил молоко.\nНапомню про паспорт." and models(llm) == [MAIN, STRONG]
+    assert reply.steps[0].handed_over is not None and reply.steps[1].answered_with_action
+
+
 def test_answer_is_left_to_the_model_when_the_step_changed_more_than_it_knew(deps: Deps) -> None:
     agent = deps.agent
     agent._quick_replies = True
@@ -432,6 +463,22 @@ def test_answer_is_left_to_the_model_when_the_step_changed_more_than_it_knew(dep
     assert agent._answer_with_action([], state(), 0) is None
     agent._quick_replies = False
     assert agent._answer_with_action(done, state(), 0) is None
+
+
+async def test_alarm_moved_by_the_bot_is_reported_by_the_model(
+    deps: Deps, user: User, llm: FakeLLM, quick: None
+) -> None:
+    # Модель поставила «на завтра» и заранее написала об этом, а бот перенёс будильник на
+    # ближайшее такое время: готовый ответ уже неверен, и его пишет модель, видя результат.
+    clock = (now_for(user) + dt.timedelta(hours=3)).replace(second=0, microsecond=0)
+    day_later = (clock + dt.timedelta(days=1)).replace(tzinfo=None).isoformat()
+    llm.call(
+        ("set_alarm", {"time": day_later, "day_named": False, "finished": True,
+                       "reply": "Поставил на завтра."})
+    ).say("Поставил на сегодня.")  # fmt: skip
+    reply = await ask(deps, user, "поставь будильник на семь")
+    assert reply.text == "Поставил на сегодня." and len(llm.requests) == 2
+    assert not reply.steps[0].answered_with_action
 
 
 async def test_several_actions_give_one_answer(

@@ -165,6 +165,48 @@ async def test_hung_request_is_cut_off_and_retried(deps: Deps, user: User, llm: 
 # --- инструменты ---
 
 
+async def test_alarm_without_a_named_day_goes_to_the_nearest_such_time(
+    deps: Deps, user: User, llm: FakeLLM
+) -> None:
+    now = now_for(user)
+    # Время суток, до которого три часа, и та же минута на сутки позже — так ошибалась модель:
+    # ночью «на 7:00» она ставила на завтрашнее утро.
+    clock = (now + dt.timedelta(hours=3)).replace(second=0, microsecond=0)
+    day_later = (clock + dt.timedelta(days=1)).replace(tzinfo=None).isoformat()
+
+    async def set_alarm(**arguments: object) -> dict:
+        llm.call(("set_alarm", arguments)).say("Поставил.")
+        await ask(deps, user, "поставь будильник")
+        return llm.tool_results()[-1]
+
+    # День не назван: когда сработать, решает код — ближайшее такое время.
+    moved = await set_alarm(time=day_later, day_named=False)
+    assert moved["alarm"]["time"] == clock.isoformat(timespec="minutes")
+    assert "ближайшее такое время" in moved["note"]
+    # День назван — время остаётся таким, каким его назвали.
+    kept = await set_alarm(time=day_later, day_named=True)
+    assert kept["alarm"]["time"] == (clock + dt.timedelta(days=1)).isoformat(timespec="minutes")
+    assert "note" not in kept
+    # Модель не ответила, назван ли день, — бот ничего не правит.
+    assert "note" not in await set_alarm(time=day_later)
+    # Время выбрано верно — править нечего.
+    right = await set_alarm(time=clock.replace(tzinfo=None).isoformat(), day_named=False)
+    assert right["alarm"]["time"] == clock.isoformat(timespec="minutes") and "note" not in right
+    # Сегодня это время уже прошло: ближайшее — завтра, без ошибки и переспрашивания.
+    passed = (now - dt.timedelta(hours=2)).replace(second=0, microsecond=0)
+    later = await set_alarm(time=passed.replace(tzinfo=None).isoformat(), day_named=False)
+    expected = (passed + dt.timedelta(days=1)).isoformat(timespec="minutes")
+    assert later["alarm"]["time"] == expected and "error" not in later
+    # С названным днём прошедшее время — по-прежнему ошибка, которую модель объяснит.
+    wrong = await set_alarm(time=passed.replace(tzinfo=None).isoformat(), day_named=True)
+    assert "уже прошло" in wrong["error"]
+
+    # Модель обязана ответить, назван ли день; проверка аргументов его отсутствие допускает.
+    schema = registry.schemas(["set_alarm"])[0]["function"]["parameters"]
+    assert "day_named" in schema["required"]
+    assert schema["properties"]["day_named"]["type"] == "boolean"
+
+
 async def test_set_alarm_uses_user_timezone(deps: Deps, user: User, llm: FakeLLM) -> None:
     tomorrow_7 = (now_for(user) + dt.timedelta(days=1)).replace(
         hour=7, minute=0, second=0, microsecond=0, tzinfo=None

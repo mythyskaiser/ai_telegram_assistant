@@ -17,6 +17,12 @@ from app.services.reminders import Repeat
 from app.timeutils import localize, utcnow
 
 
+def nearest_occurrence(clock: dt.datetime, now: dt.datetime) -> dt.datetime:
+    """Ближайшее наступление этого времени суток: сегодня, если оно ещё впереди, иначе завтра."""
+    today = now.replace(hour=clock.hour, minute=clock.minute, second=clock.second, microsecond=0)
+    return today if today > now else today + dt.timedelta(days=1)
+
+
 def alarm_to_dict(alarm: Reminder, ctx: ToolContext) -> dict[str, Any]:
     data: dict[str, Any] = {
         "id": alarm.id,
@@ -35,11 +41,20 @@ def alarm_to_dict(alarm: Reminder, ctx: ToolContext) -> dict[str, Any]:
     return data
 
 
+DAY_NAMED = "day_named"
+
+
 class SetAlarmArgs(ToolArgs):
     time: dt.datetime = Field(
         description="Когда сработать, местное время пользователя, например 2026-11-28T07:00. "
-        "Если названо только время: сегодня оно ещё не наступило — ставь на сегодня (ночью тоже: "
-        "в 03:00 «на 7:00» — это через четыре часа), уже прошло — на завтра."
+        "Если названо только время — ближайшее такое: сегодня, пока оно не наступило (и ночью "
+        "тоже), иначе завтра."
+    )
+    day_named: bool | None = Field(
+        default=None,
+        description="true — пользователь сам назвал день или срок: «сегодня», «завтра», «в "
+        "пятницу», дату, «через 20 минут». false — назвал только время («на 7:00», «в 15:30»): "
+        "тогда бот сам поставит на ближайшее такое время.",
     )
     text: str = Field(
         default="Будильник",
@@ -79,6 +94,19 @@ class SetAlarmArgs(ToolArgs):
         "напоминаний («всегда переспрашивай каждые 10 минут»).",
     )
 
+    @classmethod
+    def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Для модели day_named — обязательное «да» или «нет»: без ответа защита не сработает.
+
+        Проверка аргументов при этом по-прежнему допускает его отсутствие: тогда время берётся
+        таким, каким его назвала модель.
+        """
+        schema = super().model_json_schema(*args, **kwargs)
+        description = schema["properties"][DAY_NAMED]["description"]
+        schema["properties"][DAY_NAMED] = {"type": "boolean", "description": description}
+        schema["required"] = [*schema.get("required", []), DAY_NAMED]
+        return schema
+
 
 @registry.tool(
     "set_alarm",
@@ -93,6 +121,17 @@ class SetAlarmArgs(ToolArgs):
 )
 async def set_alarm(ctx: ToolContext, args: SetAlarmArgs) -> dict[str, Any]:
     fire_at = localize(args.time, ctx.tz)
+    moved: str | None = None
+    if args.day_named is False:
+        # День не назван — значит, ближайшее такое время. Это решает код, а не модель: ночью
+        # она иногда ставила «на 7:00» на завтрашнее утро, хотя до семи оставалось три часа.
+        nearest = nearest_occurrence(fire_at, ctx.now)
+        if nearest != fire_at:
+            fire_at = nearest
+            moved = (
+                "Пользователь не назвал день, поэтому поставлено на ближайшее такое время: "
+                f"{fire_at.isoformat(timespec='minutes')}. Назови ему именно это время."
+            )
     if fire_at <= ctx.now:
         raise AssistantError(
             f"время {fire_at.isoformat(timespec='minutes')} уже прошло, сейчас "
@@ -102,7 +141,10 @@ async def set_alarm(ctx: ToolContext, args: SetAlarmArgs) -> dict[str, Any]:
         alarm = await reminders.create_alarm(
             ctx.session, ctx.user.id, fire_at=fire_at, text=args.text, repeat=args.repeat
         )
-        return {"status": "set", "alarm": alarm_to_dict(alarm, ctx)}
+        plain: dict[str, Any] = {"status": "set", "alarm": alarm_to_dict(alarm, ctx)}
+        if moved:
+            plain["note"] = moved
+        return plain
     user = ctx.user
     try:
         plan = nagging.make_plan(
@@ -141,6 +183,8 @@ async def set_alarm(ctx: ToolContext, args: SetAlarmArgs) -> dict[str, Any]:
         "Скажи коротко, когда придут предупреждения и что после срока бот будет переспрашивать, "
         "пока пользователь не отметит «сделано» кнопкой или словом."
     )
+    if moved:
+        result["note"] = f"{moved} {result['note']}"
     return result
 
 

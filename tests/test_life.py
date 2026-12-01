@@ -890,3 +890,6 @@ def test_tool_count_and_schema_size() -> None:
     # Список открывает инструмент чтения: с изменяющим в начале модель делала лишние вызовы.
     assert schemas[0]["function"]["name"] == "get_calendar_events"
     assert len(json.dumps(schemas, ensure_ascii=False)) < 38_000
+    # Режим «ответ вместе с действием» добавляет два параметра шестнадцати инструментам.
+    quick = registry.schemas(DEFAULT_TOOLS, quick=True)
+    assert len(json.dumps(quick, ensure_ascii=False)) < 45_000

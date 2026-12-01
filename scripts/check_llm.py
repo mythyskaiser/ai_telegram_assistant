@@ -874,6 +874,80 @@ async def check_covers_and_passport(world: World) -> str | None:
     )
 
 
+async def _zone(world: World) -> dt.tzinfo:
+    """Нынешний часовой пояс пользователя: к концу набора он уже «переехал»."""
+    async with world.db.session() as session:
+        user = await session.get(User, USER_ID)
+        assert user is not None
+        return get_tz(user.timezone)
+
+
+async def offer_a_plan(world: World) -> None:
+    """Ассистент уже предложил расписание и спросил, записывать ли: дальше человек согласится."""
+    zone = await _zone(world)
+    first = utcnow().astimezone(zone).date() + dt.timedelta(days=1)
+    second = first + dt.timedelta(days=1)
+
+    def named(day: dt.date) -> str:
+        return f"{day.day} {MONTHS_GEN[day.month - 1]}"
+
+    for calendar in ("family@group", "work@group"):
+        world.google.events[calendar].clear()
+    start = dt.datetime.combine(first, dt.time(15), zone)
+    world.google.add_event("family@group", "Океанариум", start, start + dt.timedelta(hours=2))
+    asked = (
+        "У меня завтра симпозиум с 14 до 16 и разбор лабораторной с 16 до 18. Ещё хочу завтра "
+        "встретиться с Викой, а послезавтра сходить в кино. Посмотри расписание."
+    )
+    offered = (
+        f"Есть накладка: завтра, {named(first)}, в календаре стоит «Океанариум» с 15:00 до "
+        "17:00. Симпозиум 14:00–16:00 пересечётся с ним, разбор лабораторной 16:00–18:00 — "
+        f"тоже. После 18:00 завтра свободно; послезавтра, {named(second)}, свободен весь день."
+        "\n\nВстречу с Викой можно поставить завтра на 18:30, а кино — послезавтра на 12:00. "
+        "Записать всё это в календарь? И что делать с «Океанариумом»: оставить или перенести?"
+    )
+    async with world.db.session() as session:
+        await history.append(
+            session,
+            USER_ID,
+            [{"role": "user", "content": asked}, {"role": "assistant", "content": offered}],
+        )
+        await session.commit()
+
+
+async def check_whole_plan_recorded(world: World) -> str | None:
+    """Просьба из нескольких шагов выполнена целиком, и ответ рассказывает обо всём сделанном."""
+    zone = await _zone(world)
+    first = utcnow().astimezone(zone).date() + dt.timedelta(days=1)
+    second = first + dt.timedelta(days=1)
+    events = [
+        event
+        for calendar in ("family@group", "work@group")
+        for event in world.google.events[calendar].values()
+        if event.get("status") != "cancelled"
+    ]
+
+    def day_of(word: str) -> dt.date | None:
+        for event in events:
+            if word in event["summary"].lower():
+                return dt.datetime.fromisoformat(event["start"]["dateTime"]).astimezone(zone).date()
+        return None
+
+    expected = {
+        "симпоз": first,
+        "лаборат": first,
+        "вик": first,
+        "кино": second,
+        "океанариум": second,
+    }
+    wrong = [word for word, day in expected.items() if day_of(word) != day]
+    if wrong:
+        return f"не записано или не на тот день: {wrong}"
+    text = world.reply.text.lower()
+    silent = [word for word in ("симпоз", "кино", "океанариум") if word not in text]
+    return f"в ответе не сказано про: {silent}" if silent else None
+
+
 SCENARIOS = [
     Scenario("Какие у меня сегодня планы?", {"get_calendar_events"}, check_plans),
     Scenario(
@@ -1185,6 +1259,16 @@ SCENARIOS = [
         check_covers_and_passport,
         fresh=True,
         also_ok=frozenset({"set_alarm"}),
+    ),
+    # Согласие на предложенное расписание: несколько шагов, и ответ должен подытожить все,
+    # а не только последний (так было с «ответом вместе с действием» в первой версии).
+    Scenario(
+        "Запиши всё это в календарь, а океанариум перенеси на послезавтра на любое свободное время",
+        {"create_calendar_event"},
+        check_whole_plan_recorded,
+        fresh=True,
+        also_ok=frozenset({"update_calendar_event"}),
+        prepare=offer_a_plan,
     ),
 ]
 
