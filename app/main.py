@@ -73,6 +73,7 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         channels=channels,
         limits=ToolLimits(
             web_search_enabled=settings.web_search_enabled,
+            web_search_daily_limit=settings.web_search_daily_limit,
             web_subscription_limit=settings.web_subscription_limit,
             news_enabled=settings.news_enabled,
             news_channel_limit=settings.news_channel_limit,

@@ -79,6 +79,7 @@ class ToolLimits:
     """Ограничения, заданные владельцем бота в настройках."""
 
     web_search_enabled: bool = True
+    web_search_daily_limit: int = 20
     web_subscription_limit: int = 3
     news_enabled: bool = True
     news_channel_limit: int = 6
@@ -106,6 +107,9 @@ class ToolContext:
     feedback_ids: list[int] = field(default_factory=list)
     # Пользователь попросил сводку новостей: бот подготовит её в фоне после ответа.
     news_digest: bool = False
+    # Вопросы, по которым ассистент сам запустил поиск в интернете: бот выполнит его после
+    # ответа и пришлёт найденное отдельным сообщением.
+    web_queries: list[str] = field(default_factory=list)
     # В этом ходе добавлены каналы для новостей: платная сводка следом сама не запускается.
     news_channels_added: bool = False
     # В этом ходе функцию заморозили или вернули: набор инструментов нужно собрать заново.

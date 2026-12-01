@@ -15,14 +15,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import features
 from app.bot import freeze
 from app.bot import friends as friends_view
-from app.bot.formatting import esc, format_web_answer
+from app.bot.formatting import esc
 from app.bot.keyboards import ConfirmCb
+from app.bot.search import ask_web
 from app.bot.sending import drop_keyboard, edit_or_ignore, menu_state, refresh_menu
 from app.db.models import PendingAction, User
 from app.deps import Deps
 from app.errors import AssistantError
 from app.services import actions, freezing, friends, history, web
-from app.services.users import now_for
 
 router = Router(name="confirm")
 
@@ -171,26 +171,14 @@ async def _apply_day_plan(
 async def _web_search(
     action: PendingAction, ok: bool, deps: Deps, session: AsyncSession, user: User
 ) -> tuple[str, str]:
-    """Платный поиск в интернете: выполняется только после явного согласия пользователя."""
+    """Поиск в интернете по кнопке: ассистент не был уверен, что человек его ждёт."""
     question: str = action.payload["query"]
     if not ok:
         return (
             "👌 Хорошо, искать не буду.",
             f"Пользователь отказался от поиска в интернете по запросу «{question}».",
         )
-    settings = deps.settings
-    if deps.web is None or not settings.web_search_enabled:
-        raise AssistantError("поиск в интернете на этом боте выключен")
-    if await web.searches_last_day(session, user.id) >= settings.web_search_daily_limit:
-        raise AssistantError(
-            f"на сегодня поиски закончились — не больше {settings.web_search_daily_limit} в сутки"
-        )
-    answer = await deps.web.ask(question, now=now_for(user))
-    await web.log_search(session, user.id, question, "button", answer.cost)
-    return (
-        format_web_answer(question, answer),
-        f"Пользователь попросил посмотреть в интернете «{question}». Найдено: {answer.text}",
-    )
+    return await ask_web(deps, session, user, question, web.SOURCE_BUTTON)
 
 
 async def _freeze(

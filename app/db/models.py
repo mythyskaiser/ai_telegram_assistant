@@ -301,6 +301,51 @@ class ReminderOutcome(Base):
     closed_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
 
 
+class Waiting(Base):
+    """То, чего человек ждёт от кого-то к сроку: бот напомнит накануне и в день срока."""
+
+    __tablename__ = "waitings"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    # От кого ждём: «Иван», «бухгалтерия».
+    who: Mapped[str] = mapped_column(String(120))
+    # Чего ждём — полным предложением без слов «сегодня» и «завтра»: «Иван должен прислать
+    # информацию о приходе товаров на склад». Его составляет модель, поэтому род согласован.
+    text: Mapped[str] = mapped_column(String(500))
+    due_date: Mapped[dt.date] = mapped_column(Date)
+    # Время, если человек его назвал: тогда напоминания приходят в это время, а не утром.
+    due_time: Mapped[str | None] = mapped_column(String(5))
+    status: Mapped[str] = mapped_column(String(16), default="open", server_default="open")
+    # Какие напоминания уже отправлены: накануне, в день срока и вопрос на следующий день.
+    # Колонка text выше заслоняет одноимённую функцию SQLAlchemy, поэтому значение — строкой.
+    sent_before: Mapped[bool] = mapped_column(default=False, server_default="0")
+    sent_due: Mapped[bool] = mapped_column(default=False, server_default="0")
+    sent_after: Mapped[bool] = mapped_column(default=False, server_default="0")
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
+    closed_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
+
+
+class LeisureItem(Base):
+    """Занятие «на свободное время»: бот о нём не напоминает, а называет по вопросу."""
+
+    __tablename__ = "leisure_items"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    # Чем заняться, с глаголом: «Посмотреть фильм „Дюна“».
+    title: Mapped[str] = mapped_column(String(300))
+    # Сколько это займёт, если известно: по этому числу выбирается, что помещается в час.
+    minutes: Mapped[int | None] = mapped_column()
+    status: Mapped[str] = mapped_column(String(16), default="open", server_default="open")
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
+    closed_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
+
+
 class Note(Base):
     __tablename__ = "notes"
 

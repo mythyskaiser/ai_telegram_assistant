@@ -21,6 +21,7 @@ from app.bot.handlers import (
     friends,
     google,
     insight,
+    leisure,
     life,
     lists,
     menu,
@@ -29,6 +30,7 @@ from app.bot.handlers import (
     nextsteps,
     settings,
     start,
+    waiting,
     weekly,
 )
 from app.bot.middlewares import ContextMiddleware
@@ -53,6 +55,8 @@ COMMANDS = [
     BotCommand(command="summary", description="Итоги недели"),
     BotCommand(command="food", description="Дневник калорий"),
     BotCommand(command="friends", description="Друзья и общее свободное время"),
+    BotCommand(command="waiting", description="Чего и от кого я жду"),
+    BotCommand(command="freetime", description="Чем заняться в свободное время"),
     BotCommand(command="contacts", description="Важные отправители почты"),
     BotCommand(command="news", description="Новости из каналов"),
     BotCommand(command="subs", description="Сводки из интернета"),
@@ -85,6 +89,8 @@ _private.include_routers(
     weekly.router,
     nextsteps.router,
     food.router,
+    waiting.router,
+    leisure.router,
     nag.router,
     google.router,
     settings.router,

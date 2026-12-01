@@ -19,7 +19,15 @@ from app import files
 from app.bot.handlers import files as file_handlers
 from app.bot.handlers.feedback import IDEA_PROMPT, LIMIT_REACHED, THANKS
 from app.bot.keyboards import BTN_IDEA, SubscriptionCb
-from app.db.models import ChatMessage, Feedback, User, WebSearchLog, WebSubscription
+from app.config import Settings
+from app.db.models import (
+    ChatMessage,
+    Feedback,
+    PendingAction,
+    User,
+    WebSearchLog,
+    WebSubscription,
+)
 from app.deps import Deps
 from app.files import Attachment, UnsupportedFile, read_attachment
 from app.llm.agent import NO_CAPTION, user_content, user_text_for_history
@@ -475,6 +483,89 @@ async def test_search_can_be_declined_or_confirmed_by_words(
     assert await count(deps, WebSearchLog) == 1
 
 
+SUSHI = "Где поесть суши в Токио"
+
+
+async def test_obvious_question_is_searched_right_away(
+    deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, llm: FakeLLM, search: FakeSearch,
+    user: User,
+) -> None:  # fmt: skip
+    # Из вопроса ясно, что человек ждёт сведений из сети: кнопки нет, поиск идёт сразу.
+    llm.call(("search_web", {"query": SUSHI})).say("Сейчас посмотрю в интернете.")
+    await tg.text("где можно поесть суши?")
+    said, found = telegram.of("SendMessage")[-2:]
+    assert said.text == "Сейчас посмотрю в интернете." and said.reply_markup is None
+    assert found.text.startswith(f"🔎 <b>{SUSHI}</b>") and "dns-shop.ru" in found.text
+    assert llm.tool_results()[-1]["status"] == "searching"
+    (request,) = search.requests
+    assert request["messages"][1] == {"role": "user", "content": SUSHI}
+    async with deps.db.session() as session:
+        logged = (await session.scalars(select(WebSearchLog))).one()
+        assert (logged.source, logged.cost, logged.query) == ("auto", 0.19, SUSHI)
+        # Вопроса с кнопками не было: подтверждать нечего.
+        assert (await session.scalars(select(PendingAction))).all() == []
+
+    # Найденное остаётся в разговоре: следующий вопрос модель видит вместе с ним.
+    llm.say("Это рядом с вокзалом.")
+    await tg.text("а где это?")
+    seen = [m.get("content") or "" for m in llm.requests[-1]["messages"]]
+    assert any(f"посмотреть в интернете «{SUSHI}». Найдено:" in text for text in seen)
+
+    # Один вопрос — один поиск: второй вызов в том же ответе не запускается.
+    llm.call(("search_web", {"query": SUSHI}), ("search_web", {"query": S22})).say("Ищу.")
+    await tg.text("суши и телефон")
+    assert "уже запущен" in llm.tool_results()[-1]["error"] and len(search.requests) == 2
+
+
+async def test_search_started_by_the_assistant_takes_one_request_to_the_model(
+    deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, llm: FakeLLM, search: FakeSearch,
+    user: User,
+) -> None:  # fmt: skip
+    deps.agent._quick_replies = True
+    llm.call(("search_web", {"query": SUSHI, "finished": True, "reply": "Ищу в интернете."}))
+    await tg.text("где можно поесть суши?")
+    assert [m.text[:16] for m in telegram.of("SendMessage")[-2:]] == [
+        "Ищу в интернете.", "🔎 <b>Где поесть ",
+    ]  # fmt: skip
+    assert len(llm.requests) == 1 and len(search.requests) == 1
+
+
+async def test_search_without_a_button_respects_the_limit_and_failures(
+    deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, llm: FakeLLM, search: FakeSearch,
+    user: User,
+) -> None:  # fmt: skip
+    # Сбой поиска: человек узнаёт об этом, попытка не считается и остаётся в истории.
+    search.error = openai.APIConnectionError(request=httpx.Request("POST", "https://llm.test"))
+    llm.call(("search_web", {"query": SUSHI})).say("Ищу.")
+    await tg.text("где поесть суши?")
+    assert telegram.last_text.startswith("⚠️ Не получилось посмотреть в интернете")
+    assert await count(deps, WebSearchLog) == 0
+    search.error = None
+    attempts = len(search.requests)  # дальше до платного запроса дело дойти не должно
+
+    # Предел общий для поисков по кнопке и без неё, и проверяет его код, а не модель.
+    deps.settings.web_search_daily_limit = 2
+    deps.agent._limits = ToolLimits(web_search_daily_limit=2)
+    async with deps.db.session() as session:
+        await web.log_search(session, USER_ID, "раз", "button", 0.2)
+        await web.log_search(session, USER_ID, "два", "auto", 0.2)
+        await session.commit()
+    llm.call(("search_web", {"query": SUSHI})).say("На сегодня поиски закончились.")
+    await tg.text("где поесть суши?")
+    assert "не больше 2 в сутки" in llm.tool_results()[-1]["error"]
+    assert telegram.last_text == "На сегодня поиски закончились."
+    assert len(search.requests) == attempts
+
+    # Поиск выключен владельцем — не запускается и так.
+    deps.agent._limits = ToolLimits(web_search_enabled=False)
+    llm.call(("search_web", {"query": SUSHI})).say("Поиск выключен.")
+    await tg.text("где поесть суши?")
+    assert "выключен" in llm.tool_results()[-1]["error"] and len(search.requests) == attempts
+    # По умолчанию в сутки доступно двадцать поисков.
+    assert Settings.model_fields["web_search_daily_limit"].default == 20
+    assert ToolLimits().web_search_daily_limit == 20
+
+
 async def test_search_has_a_daily_limit_per_user(
     deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, llm: FakeLLM, search: FakeSearch,
     user: User,
@@ -482,7 +573,7 @@ async def test_search_has_a_daily_limit_per_user(
     deps.settings.web_search_daily_limit = 2
     async with deps.db.session() as session:
         await web.log_search(session, USER_ID, "раз", "button", 0.2)
-        await web.log_search(session, USER_ID, "два", "button", 0.2)
+        await web.log_search(session, USER_ID, "два", "auto", 0.2)
         # Сводки по подпискам в суточный лимит кнопки не входят.
         await web.log_search(session, USER_ID, "три", "subscription", 0.2)
         await session.commit()

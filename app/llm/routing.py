@@ -39,6 +39,9 @@ READ_TOOLS: frozenset[str] = frozenset(
         "find_time_with_friend",
         "get_screen",
         "offer_web_search",
+        "search_web",
+        "list_waiting",
+        "list_leisure",
     }
 )
 

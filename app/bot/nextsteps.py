@@ -164,6 +164,10 @@ async def suggest(deps: Deps, session: AsyncSession, user: User, reply: AgentRep
         steps.append(_screen("notes", "📝 Заметки"))
     if "get_unread_emails" in names:
         steps.append(_screen("mail", "📬 Почта"))
+    if names & {"add_waiting", "update_waiting"}:
+        steps.append(_screen("waiting", "⏳ Жду ответа"))
+    if names & {"add_leisure", "close_leisure"}:
+        steps.append(_screen("leisure", "🛋 Весь список"))
     if any(call.name == "add_news_channels" and call.result.get("added") for call in calls):
         steps.append(Step("digest_now", "📰 Сводка сейчас", NewsCb(action="digest").pack()))
     if "create_web_subscription" in names:

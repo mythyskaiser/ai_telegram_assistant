@@ -33,6 +33,8 @@ Screen = Literal[
     "summary",
     "food",
     "friends",
+    "waiting",
+    "leisure",
 ]
 
 
@@ -44,7 +46,9 @@ class ShowScreenArgs(ToolArgs):
         "memory — что бот помнит о пользователе; settings — настройки; subscriptions — "
         "подписки на сводки из интернета; news — каналы для новостей; contacts — важные "
         "отправители почты; features — какие функции включены и заморожены; menu — настройка "
-        "кнопок меню; summary — итоги недели; food — дневник калорий за сегодня; friends — друзья."
+        "кнопок меню; summary — итоги недели; food — дневник калорий за сегодня; friends — "
+        "друзья; waiting — чего и от кого пользователь ждёт; leisure — чем заняться в "
+        "свободное время."
     )
 
 

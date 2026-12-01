@@ -36,7 +36,7 @@ from app.llm.tools.registry import (
     ToolRegistry,
 )
 from app.llm.usage import Step, ToolTrace, read_usage, readable_json, shorten
-from app.services import contacts, facts, friends, history, news
+from app.services import contacts, facts, friends, history, leisure, news, waiting
 from app.services.users import now_for
 from app.timeutils import utcnow
 from app.weather import WeatherService
@@ -84,6 +84,8 @@ class AgentReply:
     feedback_ids: list[int] = field(default_factory=list)
     # Нужно подготовить и прислать сводку новостей из каналов.
     news_digest: bool = False
+    # Вопросы, по которым нужно сразу поискать в интернете и прислать найденное.
+    web_queries: list[str] = field(default_factory=list)
     tools_used: list[str] = field(default_factory=list)
     # Что именно сделали инструменты — с аргументами и результатами.
     calls: list[ToolCall] = field(default_factory=list)
@@ -206,6 +208,8 @@ class Agent:
             news_channels=await news.list_channels(session, user.id),
             mail_contacts=await contacts.list_contacts(session, user.id),
             friends=await friends.list_friends(session, user.id),
+            waitings=await waiting.list_open(session, user.id),
+            leisure_items=await leisure.list_open(session, user.id),
         )
         past = await history.load(
             session,
@@ -368,6 +372,7 @@ class Agent:
             screens=ctx.screens,
             feedback_ids=ctx.feedback_ids,
             news_digest=ctx.news_digest,
+            web_queries=ctx.web_queries,
             tools_used=tools_used,
             calls=done,
             steps=steps,

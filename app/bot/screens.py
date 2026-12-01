@@ -14,6 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import features
 from app.bot import food, freeze, friends, views, weekly
+from app.bot import leisure as leisure_view
+from app.bot import waiting as waiting_view
 from app.bot.sending import send_html
 from app.db.models import User
 from app.deps import Deps
@@ -43,6 +45,8 @@ ScreenName = Literal[
     "summary",
     "food",
     "friends",
+    "waiting",
+    "leisure",
 ]
 SCREEN_NAMES: tuple[str, ...] = get_args(ScreenName)
 
@@ -73,6 +77,8 @@ SCREEN_FEATURES = {
     "food": "calories",
     "friends": "friends",
     "friend_invite": "friends",
+    "waiting": "waiting",
+    "leisure": "leisure",
 }
 
 
@@ -129,6 +135,10 @@ async def send_screen(deps: Deps, session: AsyncSession, user: User, name: str) 
         text, keyboard = await food.food_view(session, user)
     elif name == "friends":
         text, keyboard = await friends.friends_view(session, user)
+    elif name == "waiting":
+        text, keyboard = await waiting_view.waiting_view(session, user)
+    elif name == "leisure":
+        text, keyboard = await leisure_view.leisure_view(session, user)
     elif name == "friend_invite":
         # Не экран, а действие по просьбе: ссылка-приглашение отдельным сообщением.
         await friends.send_invite(deps, session, user)

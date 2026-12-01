@@ -106,6 +106,7 @@ FEATURES: tuple[Feature, ...] = (
         "🔎",
         (
             "offer_web_search",
+            "search_web",
             "create_web_subscription",
             "list_web_subscriptions",
             "delete_web_subscription",
@@ -118,6 +119,20 @@ FEATURES: tuple[Feature, ...] = (
         "📰",
         ("add_news_channels", "remove_news_channels", "make_news_digest"),
         commands=("news",),
+    ),
+    Feature(
+        "waiting",
+        "Жду ответа",
+        "⏳",
+        ("add_waiting", "list_waiting", "update_waiting"),
+        commands=("waiting",),
+    ),
+    Feature(
+        "leisure",
+        "На свободное время",
+        "🛋",
+        ("add_leisure", "list_leisure", "close_leisure"),
+        commands=("freetime",),
     ),
     Feature(
         "friends",

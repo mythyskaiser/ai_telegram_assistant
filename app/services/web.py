@@ -98,15 +98,22 @@ async def log_search(
     await session.flush()
 
 
-async def searches_last_day(session: AsyncSession, user_id: int, source: str = "button") -> int:
-    """Сколько поисков пользователь запустил за последние сутки."""
+# Откуда пришёл поиск: по кнопке под ответом или его сразу запустил ассистент. В суточный
+# предел идут оба; сводки по подписке считаются отдельно.
+SOURCE_BUTTON = "button"
+SOURCE_AUTO = "auto"
+ASKED_SOURCES = (SOURCE_BUTTON, SOURCE_AUTO)
+
+
+async def searches_last_day(session: AsyncSession, user_id: int) -> int:
+    """Сколько поисков человек получил за последние сутки — по кнопке и без неё."""
     since = utcnow() - dt.timedelta(days=1)
     count = await session.scalar(
         select(func.count())
         .select_from(WebSearchLog)
         .where(
             WebSearchLog.user_id == user_id,
-            WebSearchLog.source == source,
+            WebSearchLog.source.in_(ASKED_SOURCES),
             WebSearchLog.created_at >= since,
         )
     )

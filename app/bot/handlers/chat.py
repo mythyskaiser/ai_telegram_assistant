@@ -20,6 +20,7 @@ from app.bot.handlers.feedback import forward_feedback
 from app.bot.handlers.nag import answer_by_words
 from app.bot.news import run_digest
 from app.bot.screens import send_screen
+from app.bot.search import answer_from_web
 from app.bot.sending import menu_state, refresh_menu, send_agent_reply, send_html
 from app.bot.trace import format_trace
 from app.db.models import User
@@ -102,6 +103,9 @@ async def process_text(
     if reply.news_digest:
         # Сводка готовится около минуты — в фоне, чтобы бот оставался доступен.
         deps.spawn(run_digest(deps, user.id, "request"))
+    for question in reply.web_queries:
+        # Из вопроса было ясно, что нужен интернет: ассистент сказал, что ищет, — ищем.
+        await answer_from_web(message, deps, session, user, question)
 
 
 def with_forward_note(message: Message, text: str) -> str:

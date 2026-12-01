@@ -28,6 +28,8 @@ from . import (  # noqa: F401  isort: skip
     menu,
     web,
     news,
+    waiting,
+    leisure,
     feedback,
     nutrition,
     friends,

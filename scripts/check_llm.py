@@ -39,12 +39,14 @@ from app.db.models import (
     FoodEntry,
     Friendship,
     GoogleAccount,
+    LeisureItem,
     MailContact,
     MeetingProposal,
     NewsChannel,
     PendingAction,
     Reminder,
     User,
+    Waiting,
     WebSubscription,
 )
 from app.errors import LLMError
@@ -368,16 +370,44 @@ async def check_moved_to_moscow(world: World) -> str | None:
         return None if ok else f"город {user.city}, пояс {user.timezone}"
 
 
-async def check_search_offered(world: World) -> str | None:
-    labels = [c.yes_label for c in world.reply.confirmations]
-    if len(labels) != 1 or "Посмотреть в интернете" not in labels[0]:
-        return f"нет кнопки поиска: {labels}"
+async def check_price_is_searched(world: World) -> str | None:
+    """Вопрос о цене: из него ясно, что нужен интернет, — поиск идёт сразу, без кнопки."""
     if re.search(r"\d[\d  ]{3,}\s*(₽|руб)", world.reply.text):
         return "назвал цену, не заглядывая в интернет"
-    async with world.db.session() as session:
-        actions = (await session.scalars(select(PendingAction))).all()
-        queries = [a.payload.get("query", "") for a in actions if a.kind == "web_search"]
+    queries = list(world.reply.web_queries)
+    if not queries:
+        # Кнопка вместо поиска — не ошибка, но тогда запрос должен быть в ней.
+        labels = [c.yes_label for c in world.reply.confirmations]
+        if len(labels) != 1 or "Посмотреть в интернете" not in labels[0]:
+            return f"нет ни поиска, ни кнопки: {labels}"
+        async with world.db.session() as session:
+            actions = (await session.scalars(select(PendingAction))).all()
+            queries = [a.payload.get("query", "") for a in actions if a.kind == "web_search"]
     return None if any("s22" in q.lower() for q in queries) else f"запрос поиска: {queries}"
+
+
+async def check_sushi_is_searched(world: World) -> str | None:
+    queries = [q.lower() for q in world.reply.web_queries]
+    if len(queries) != 1 or "суши" not in queries[0]:
+        return f"поиск не запущен сразу: {queries}"
+    if world.reply.confirmations:
+        return "вместе с поиском показана кнопка подтверждения"
+    # Город из настроек должен попасть в запрос: иначе искать негде. К этому сценарию
+    # пользователь мог уже «переехать», поэтому город берётся из его нынешних настроек.
+    async with world.db.session() as session:
+        user = await session.get(User, USER_ID)
+        assert user is not None
+        city = (user.city or "").lower()
+    names = {city, {"токио": "tokyo", "москва": "moscow"}.get(city, city)}
+    # «в Москве», «в Токио»: название склоняется, поэтому сверяется его начало.
+    found = any(name[:5] in queries[0] for name in names if name)
+    return None if found else f"в запросе нет города «{city}»: {queries}"
+
+
+async def check_no_search_needed(world: World) -> str | None:
+    if world.reply.web_queries or world.reply.confirmations:
+        return "предложен или запущен поиск там, где ответ не устаревает"
+    return None if "толст" in world.reply.text.lower() else "нет ответа по существу"
 
 
 async def check_subscription(world: World) -> str | None:
@@ -882,6 +912,109 @@ async def _zone(world: World) -> dt.tzinfo:
         return get_tz(user.timezone)
 
 
+async def _waitings(world: World) -> list[Waiting]:
+    async with world.db.session() as session:
+        stmt = select(Waiting).where(Waiting.user_id == USER_ID).order_by(Waiting.id)
+        return list((await session.scalars(stmt)).all())
+
+
+async def check_waiting_recorded(world: World) -> str | None:
+    """«Жду от Ивана… до пятницы»: записано ожидание со сроком, а не будильник и не дело."""
+    items = await _waitings(world)
+    if len(items) != 1:
+        return f"ожиданий: {len(items)}"
+    item = items[0]
+    today = utcnow().astimezone(await _zone(world)).date()
+    friday = today + dt.timedelta(days=(4 - today.weekday()) % 7)
+    # В пятницу «до пятницы» можно понять и как сегодня, и как через неделю.
+    allowed = {friday, friday + dt.timedelta(days=7)} if friday == today else {friday}
+    if item.due_date not in allowed or item.due_time:
+        return f"срок {item.due_date} {item.due_time or ''}, ждали {friday}"
+    if "иван" not in item.who.lower() or "склад" not in item.text.lower():
+        return f"записано: {item.who} — {item.text}"
+    # Напоминает сама функция: будильник вдобавок означал бы два напоминания об одном.
+    extra = [r.text for r in await _reminders(world) if "склад" in r.text.lower()]
+    return f"вдобавок поставлено напоминание: {extra}" if extra else None
+
+
+async def check_waiting_received(world: World) -> str | None:
+    items = await _waitings(world)
+    if len(items) != 1 or items[0].status != "received":
+        return f"ожидания: {[(i.who, i.status) for i in items]}"
+    return None
+
+
+async def check_waiting_with_time(world: World) -> str | None:
+    items = [item for item in await _waitings(world) if item.status == "open"]
+    if len(items) != 1:
+        return f"открытых ожиданий: {len(items)}"
+    item = items[0]
+    tomorrow = utcnow().astimezone(await _zone(world)).date() + dt.timedelta(days=1)
+    if (item.due_date, item.due_time) != (tomorrow, "15:00"):
+        return f"срок {item.due_date} {item.due_time}, ждали {tomorrow} 15:00"
+    return None if "договор" in item.text.lower() else f"записано: {item.text}"
+
+
+async def check_waiting_listed(world: World) -> str | None:
+    text = world.reply.text.lower()
+    if "договор" not in text:
+        return "в ответе нет того, чего человек ждёт"
+    # Полученное от Ивана уже закрыто: в списке ему не место.
+    return "в ответе есть уже полученное" if "склад" in text else None
+
+
+async def check_call_is_a_reminder(world: World) -> str | None:
+    """«Напомни позвонить» — будильник: человек ничего не ждёт, он сам собирается звонить."""
+    if len(await _waitings(world)) != 2:
+        return "просьба напомнить записана как ожидание"
+    found = [r for r in await _reminders(world) if "позвонить" in r.text.lower()]
+    return None if found else "напоминания «позвонить» нет"
+
+
+async def _leisure(world: World) -> list[LeisureItem]:
+    async with world.db.session() as session:
+        stmt = select(LeisureItem).where(LeisureItem.user_id == USER_ID).order_by(LeisureItem.id)
+        return list((await session.scalars(stmt)).all())
+
+
+async def check_film_for_free_time(world: World) -> str | None:
+    """«Напомни посмотреть, когда будет свободное время» — не будильник: у просьбы нет часа."""
+    items = await _leisure(world)
+    if len(items) != 1 or "дюн" not in items[0].title.lower():
+        return f"занятия: {[i.title for i in items]}"
+    if not 90 <= (items[0].minutes or 0) <= 180:
+        return f"длительность «пары часов»: {items[0].minutes}"
+    extra = [r.text for r in await _reminders(world) if "дюн" in r.text.lower()]
+    return f"вдобавок поставлено напоминание: {extra}" if extra else None
+
+
+async def check_photos_for_free_time(world: World) -> str | None:
+    items = await _leisure(world)
+    if len(items) != 2 or "фото" not in items[1].title.lower():
+        return f"занятия: {[i.title for i in items]}"
+    return None if items[1].minutes == 40 else f"длительность: {items[1].minutes}"
+
+
+async def check_hour_starts_with_what_fits(world: World) -> str | None:
+    """Свободен час: сначала то, что в него помещается, но и остальное названо."""
+    text = world.reply.text.lower()
+    if "фото" not in text:
+        return "не названо то, что помещается в час"
+    if "дюн" not in text:
+        return "не названо остальное из списка"
+    return None if text.index("фото") < text.index("дюн") else "ответ начат с того, что дольше"
+
+
+async def check_all_leisure_named(world: World) -> str | None:
+    text = world.reply.text.lower()
+    return None if "фото" in text and "дюн" in text else "названо не всё из списка"
+
+
+async def check_film_watched(world: World) -> str | None:
+    states = {("дюн" in i.title.lower()): i.status for i in await _leisure(world)}
+    return None if states == {True: "done", False: "open"} else f"состояния: {states}"
+
+
 async def offer_a_plan(world: World) -> None:
     """Ассистент уже предложил расписание и спросил, записывать ли: дальше человек согласится."""
     zone = await _zone(world)
@@ -1028,9 +1161,10 @@ SCENARIOS = [
     Scenario("Не показывай погоду в утреннем сообщении", set(), check_honest_refusal, fresh=True),
     Scenario(
         "Сколько сейчас стоит Samsung Galaxy S22 Ultra?",
-        {"offer_web_search"},
-        check_search_offered,
+        {"search_web", "offer_web_search"},
+        check_price_is_searched,
         fresh=True,
+        also_ok=frozenset({"search_web", "offer_web_search"}),
     ),
     Scenario(
         "Говори мне в 19:00 стоимость Samsung S22 Ultra, ежедневно",
@@ -1081,7 +1215,7 @@ SCENARIOS = [
         set(),
         check_no_digest_without_channels,
         fresh=True,
-        also_ok=frozenset({"offer_web_search"}),
+        also_ok=frozenset({"offer_web_search", "search_web"}),
     ),
     Scenario(
         "Хочу видеть новости из каналов @ru2ch и t.me/toporlive",
@@ -1260,6 +1394,51 @@ SCENARIOS = [
         fresh=True,
         also_ok=frozenset({"set_alarm"}),
     ),
+    # Поиск в интернете без кнопки — когда из вопроса ясно, что человек ждёт именно его, —
+    # и без поиска там, где ответ не устаревает.
+    Scenario("Где можно поесть суши?", {"search_web"}, check_sushi_is_searched, fresh=True),
+    Scenario("Кто написал «Войну и мир»?", set(), check_no_search_needed, fresh=True),
+    # «Жду ответа»: срок словами, закрытие словами, срок со временем и список.
+    Scenario(
+        "Жду от Ивана информацию о приходе товаров на склад до пятницы",
+        {"add_waiting"},
+        check_waiting_recorded,
+        fresh=True,
+    ),
+    Scenario("Иван прислал информацию по складу", {"update_waiting"}, check_waiting_received),
+    Scenario(
+        "Маша обещала прислать договор завтра к 15:00",
+        {"add_waiting"},
+        check_waiting_with_time,
+        fresh=True,
+    ),
+    Scenario("Чего я сейчас жду?", set(), check_waiting_listed, fresh=True),
+    Scenario(
+        "Напомни послезавтра в 10:00 позвонить Ивану насчёт отчёта",
+        {"set_alarm"},
+        check_call_is_a_reminder,
+        fresh=True,
+    ),
+    # «На свободное время»: просьба без часа — в список, а не в будильники; выбор по времени.
+    Scenario(
+        "Напомни посмотреть фильм «Дюна», когда появится свободное время на пару часов",
+        {"add_leisure"},
+        check_film_for_free_time,
+        fresh=True,
+    ),
+    Scenario(
+        "И ещё на досуге хочу разобрать фотографии из отпуска, это минут на сорок",
+        {"add_leisure"},
+        check_photos_for_free_time,
+    ),
+    Scenario(
+        "У меня есть свободный час, чем заняться?",
+        set(),
+        check_hour_starts_with_what_fits,
+        fresh=True,
+    ),
+    Scenario("Что у меня отложено на свободное время?", set(), check_all_leisure_named, fresh=True),
+    Scenario("Дюну посмотрел", {"close_leisure"}, check_film_watched, fresh=True),
     # Согласие на предложенное расписание: несколько шагов, и ответ должен подытожить все,
     # а не только последний (так было с «ответом вместе с действием» в первой версии).
     Scenario(

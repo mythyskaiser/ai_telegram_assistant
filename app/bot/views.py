@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import features, menu
 from app.bot import food, observations, weekly
 from app.bot import formatting as fmt
+from app.bot import waiting as waiting_view
 from app.bot.keyboards import (
     alarms_keyboard,
     contacts_keyboard,
@@ -33,7 +34,18 @@ from app.db.models import TodoItem, User
 from app.deps import Deps
 from app.errors import AssistantError
 from app.google.calendar import CALENDAR_EMOJI
-from app.services import contacts, dates, facts, habits, lists, news, notes, reminders, web
+from app.services import (
+    contacts,
+    dates,
+    facts,
+    habits,
+    lists,
+    news,
+    notes,
+    reminders,
+    waiting,
+    web,
+)
 from app.services.lists import ListKind
 from app.services.users import now_for, quiet_hours_text, schedule_conflicts, tz_of
 from app.timeutils import day_bounds, fmt_date, fmt_time, tz_offset, utcnow
@@ -244,6 +256,11 @@ async def morning(deps: Deps, session: AsyncSession, user: User) -> str:
     ahead = await _dates_ahead(session, user, today) if "dates" in on else None
     if ahead:
         parts.append(ahead)
+    if "waiting" in on:
+        # Чего человек ждёт сегодня и завтра. Отдельное напоминание придёт часом позже.
+        awaited = waiting_view.morning_block(await waiting.list_open(session, user.id), today)
+        if awaited:
+            parts.append(awaited)
     connected = deps.google.configured and await deps.google.account(session, user.id)
     if connected and "mail" in on:
         parts.append(await mail_overview(deps, session, user, DIGEST_MAIL_LIMIT))

@@ -151,6 +151,21 @@ class NagCb(CallbackData, prefix="ng"):
     reminder_id: int
 
 
+class WaitCb(CallbackData, prefix="wt"):
+    """Ответ на напоминание «жду ответа» или кнопка на экране со списком ожиданий."""
+
+    action: str  # got — получил; more — жду ещё, напомни завтра; drop — больше не жду
+    waiting_id: int
+    screen: bool = False  # нажато на экране со списком: его нужно обновить на месте
+
+
+class LeisureCb(CallbackData, prefix="ls"):
+    """Кнопка на экране «На свободное время»."""
+
+    action: str  # done — сделал, убрать из списка
+    item_id: int
+
+
 class FoodCb(CallbackData, prefix="fd"):
     # portion — записать часть блюда (ref — отложенный вопрос, value — проценты);
     # drop — убрать запись дневника (value — её id).

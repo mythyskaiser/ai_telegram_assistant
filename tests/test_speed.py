@@ -339,6 +339,7 @@ def test_only_simple_actions_get_the_extra_parameters() -> None:
         "add_todo", "mark_todo_done", "remove_todo", "set_alarm", "cancel_alarm",
         "remember_fact", "forget_fact", "save_note", "delete_note",
         "create_calendar_event", "update_calendar_event", "get_screen", "make_news_digest",
+        "search_web", "add_waiting", "update_waiting", "add_leisure", "close_leisure",
     }  # fmt: skip
     for name in marked:
         assert fast[name]["required"] == [*plain[name].get("required", []), FINISHED]

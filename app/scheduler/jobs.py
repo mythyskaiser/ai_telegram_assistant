@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import features
 from app.bot import formatting as fmt
 from app.bot import nag, views, weekly
+from app.bot import waiting as waiting_view
 from app.bot.keyboards import (
     fired_alarm_keyboard,
     habit_reminder_keyboard,
@@ -29,6 +30,7 @@ from app.db.models import (
     OAuthState,
     Reminder,
     User,
+    Waiting,
     WebSubscription,
 )
 from app.deps import Deps
@@ -45,6 +47,7 @@ from app.services import (
     lists,
     nagging,
     reminders,
+    waiting,
     web,
 )
 from app.services.users import in_quiet_hours, now_for, tz_of
@@ -74,6 +77,7 @@ def build_scheduler(deps: Deps) -> AsyncIOScheduler:
     scheduler.add_job(send_morning, "cron", second=20, args=[deps], id="morning")
     scheduler.add_job(send_evening, "cron", second=30, args=[deps], id="evening")
     scheduler.add_job(remind_habits, "cron", second=40, args=[deps], id="habits")
+    scheduler.add_job(remind_waitings, "cron", second=45, args=[deps], id="waitings")
     scheduler.add_job(
         check_important_mail, "cron", minute="*/15", second=50, args=[deps], id="mail_alerts"
     )
@@ -351,6 +355,36 @@ async def remind_habits(deps: Deps) -> int:
                 await session.commit()
             except TelegramAPIError as exc:
                 log.warning("не удалось напомнить о привычке %s: %s", habit.id, exc)
+    return sent
+
+
+# --- жду ответа ---
+
+
+async def remind_waitings(deps: Deps) -> int:
+    """Напоминает о том, чего человек ждёт: накануне срока, в срок и один раз после него.
+
+    В тихие часы молчит: напоминание уйдёт, как только они закончатся.
+    """
+    sent = 0
+    async with deps.db.session() as session:
+        stmt = select(Waiting).where(Waiting.status == waiting.OPEN).order_by(Waiting.id)
+        for item in (await session.scalars(stmt)).all():
+            user = await session.get(User, item.user_id)
+            if user is None or not features.is_on(user, "waiting"):
+                continue
+            stage = waiting.pending(item, user, now_for(user))
+            if stage is None or in_quiet_hours(user):
+                continue
+            try:
+                await waiting_view.remind(deps, session, user, item, stage)
+                sent += 1
+            except TelegramForbiddenError:
+                # Человек остановил бота: напоминать некому.
+                waiting.close(item, waiting.DROPPED)
+            except TelegramAPIError as exc:
+                log.warning("не удалось напомнить об ожидании %s: %s", item.id, exc)
+            await session.commit()
     return sent
 
 

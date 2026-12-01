@@ -1,7 +1,9 @@
 """Инструменты поиска в интернете.
 
-Поиск платный, поэтому модель его не запускает: она только предлагает кнопку
-«Посмотреть в интернете» или заводит подписку по прямой просьбе пользователя.
+Поиск платный. Когда из вопроса ясно, что человек ждёт сведений из сети («где поесть суши?»),
+ассистент запускает его сам — так решил владелец бота: лишняя кнопка только мешала. Когда не
+уверен — предлагает кнопку «Посмотреть в интернете». Суточный предел один на оба пути.
+Регулярные сводки заводятся только по прямой просьбе.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from pydantic import Field
 from app.db.models import WebSubscription
 from app.errors import AssistantError
 from app.llm.tools.base import registry
-from app.llm.tools.registry import Confirmation, NoArgs, ToolArgs, ToolContext
+from app.llm.tools.registry import Confirmation, NoArgs, ToolArgs, ToolContext, plain_if
 from app.services import actions, web
 from app.services.web import MAX_QUERY_LENGTH, REPEAT_LABELS, SubscriptionLimit, SubscriptionRepeat
 
@@ -44,9 +46,9 @@ class OfferSearchArgs(ToolArgs):
     "offer_web_search",
     """Предлагает пользователю посмотреть ответ в интернете: под сообщением появится кнопка
     «Посмотреть в интернете», и поиск выполнится, только когда он её нажмёт. Используй, когда
-    для ответа нужны свежие сведения из сети — цены, курсы, новости, расписания, наличие, —
-    или пользователь прямо просит найти что-то в интернете. Сам ты в интернет не ходишь и
-    такие ответы не выдумываешь. Для погоды используй get_weather, а не поиск.""",
+    свежие сведения из сети могли бы пригодиться, но ты не уверен, что человек ждёт именно
+    поиска. Если это ясно из вопроса — search_web. Сам ты в интернет не ходишь и такие ответы
+    не выдумываешь. Для погоды используй get_weather, а не поиск.""",
 )
 async def offer_web_search(ctx: ToolContext, args: OfferSearchArgs) -> dict[str, Any]:
     if not ctx.limits.web_search_enabled:
@@ -64,6 +66,31 @@ async def offer_web_search(ctx: ToolContext, args: OfferSearchArgs) -> dict[str,
         "status": "button_shown",
         "note": "Пользователю показана кнопка «Посмотреть в интернете». Скажи одной фразой, что "
         "сам этого не знаешь, но можешь посмотреть в интернете по кнопке. Ответ не выдумывай.",
+    }
+
+
+@registry.tool(
+    "search_web",
+    """Ищет ответ в интернете сразу, без кнопки: найденное со ссылками придёт пользователю
+    отдельным сообщением через несколько секунд. Вызывай, когда из вопроса ясно, что человек
+    ждёт свежих сведений из сети: «где поесть суши?», «курс доллара», «сколько стоит…», «что
+    идёт в кино», «во сколько закрывается…», «найди в интернете…». Один вопрос — один вызов.
+    Для погоды используй get_weather.""",
+    plain=plain_if({"status", "note"}, status="searching"),
+)
+async def search_web(ctx: ToolContext, args: OfferSearchArgs) -> dict[str, Any]:
+    if not ctx.limits.web_search_enabled:
+        raise AssistantError(SEARCH_OFF)
+    if ctx.web_queries:
+        raise AssistantError("поиск в этом ответе уже запущен: один вопрос — один поиск")
+    limit = ctx.limits.web_search_daily_limit
+    if await web.searches_last_day(ctx.session, ctx.user.id) >= limit:
+        raise AssistantError(f"на сегодня поиски закончились — не больше {limit} в сутки")
+    ctx.web_queries.append(args.query)
+    return {
+        "status": "searching",
+        "note": "Поиск запущен: найденное со ссылками придёт пользователю отдельным сообщением "
+        "через несколько секунд. Скажи одной фразой, что ищешь. Сам ответ не называй.",
     }
 
 

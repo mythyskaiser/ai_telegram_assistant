@@ -21,7 +21,15 @@ import datetime as dt
 from collections.abc import Sequence
 
 from app import features, menu
-from app.db.models import GoogleAccount, MailContact, NewsChannel, User, UserFact
+from app.db.models import (
+    GoogleAccount,
+    LeisureItem,
+    MailContact,
+    NewsChannel,
+    User,
+    UserFact,
+    Waiting,
+)
 from app.timeutils import MONTHS_GEN, WEEKDAYS, tz_offset
 
 _TEMPLATE = """\
@@ -84,13 +92,14 @@ id. Если подходит несколько событий — уточни
 содержимое ты видишь в его реплике. Отвечай по нему и выполняй то, о чём он просит: «добавь в \
 календарь» по афише или билету, «занеси в покупки» по фото списка, «о чём документ?». Если на \
 изображении чего-то не разобрать — скажи об этом, не додумывай.
-16. Интернет. Прямого доступа в сеть у тебя нет, а поиск платный, поэтому сам ты его не \
-запускаешь. Когда нужны свежие сведения — цены, курсы, новости, расписания, наличие — или \
-пользователь просит найти что-то в интернете, вызови offer_web_search: под ответом появится \
-кнопка «Посмотреть в интернете». Сам такие сведения не называй и не выдумывай; на вопросы, \
-ответ на которые не устаревает, отвечай без поиска. Регулярная сводка («каждый день в 19:00 \
-говори цену…») — create_web_subscription. Найденное появится в истории записью в скобках — \
-дальше опирайся на неё.
+16. Интернет. Прямого доступа в сеть у тебя нет: свежие сведения оттуда приносит поиск, и он \
+платный. Когда из вопроса ясно, что человек ждёт сведений из сети — «где поесть суши?», «курс \
+доллара», «сколько стоит…», «что идёт в кино», «найди в интернете…», — вызови search_web: \
+найденное придёт ему отдельным сообщением. Если не уверен, что он ждёт именно поиска, — \
+offer_web_search: под ответом появится кнопка «Посмотреть в интернете». Сам такие сведения не \
+называй и не выдумывай; на вопросы, ответ на которые не устаревает, отвечай без поиска. \
+Регулярная сводка («каждый день в 19:00 говори цену…») — create_web_subscription. Найденное \
+появится в истории записью в скобках — дальше опирайся на неё.
 17. Обратная связь. Через send_feedback передавай разработчикам только то, что пользователь \
 сам адресует им: «передай разработчикам…», «добавьте…», «было бы удобно, если бы ты умел…», \
 жалобу на работу бота. Если он просто попросил о том, чего ты не умеешь, сам ничего не \
@@ -260,6 +269,21 @@ def _facts_block(known_facts: Sequence[UserFact]) -> str:
     return "\n".join(f"[{fact.id}] {fact.text}" for fact in known_facts)
 
 
+# Сколько занятий «на свободное время» попадает в контекст; остальные — через list_leisure.
+LEISURE_IN_CONTEXT = 15
+
+
+def _leisure_line(items: Sequence[LeisureItem]) -> str:
+    """Занятия с id: «посмотрел „Дюну“» закрывается одним вызовом, без чтения списка."""
+    shown = "; ".join(
+        f"[{item.id}] {item.title}{f' ({item.minutes} мин)' if item.minutes else ''}"
+        for item in items[:LEISURE_IN_CONTEXT]
+    )
+    rest = len(items) - LEISURE_IN_CONTEXT
+    more = f"; и ещё {rest} — list_leisure" if rest > 0 else ""
+    return f"На свободное время (close_leisure): {shown}{more}."
+
+
 def build_context(
     user: User,
     now: dt.datetime,
@@ -270,6 +294,8 @@ def build_context(
     news_channels: Sequence[NewsChannel] = (),
     mail_contacts: Sequence[MailContact] = (),
     friends: Sequence[User] = (),
+    waitings: Sequence[Waiting] = (),
+    leisure_items: Sequence[LeisureItem] = (),
 ) -> str:
     """Сообщение «Контекст» для этого запроса. `now` — текущее время в поясе пользователя."""
     active = features.active_keys(user, now.astimezone(dt.UTC))
@@ -292,6 +318,16 @@ def build_context(
     if "calories" in active:
         goal = f"{user.calorie_goal} ккал в день" if user.calorie_goal else "не задана"
         details.append(f"Дневник калорий включён. Норма: {goal}.")
+    if "waiting" in active and waitings:
+        # С id прямо в контексте «Иван прислал» закрывается одним вызовом, без чтения списка.
+        listed = "; ".join(
+            f"[{item.id}] до {item.due_date.isoformat()}"
+            f"{f' {item.due_time}' if item.due_time else ''} — {item.text}"
+            for item in waitings
+        )
+        details.append(f"Пользователь ждёт ответа (update_waiting): {listed}.")
+    if "leisure" in active and leisure_items:
+        details.append(_leisure_line(leisure_items))
     return _CONTEXT.format(
         weekday=WEEKDAYS[now.weekday()],
         date=f"{now.day} {MONTHS_GEN[now.month - 1]} {now.year} года ({now.date().isoformat()})",
