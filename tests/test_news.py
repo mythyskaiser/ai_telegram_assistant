@@ -760,10 +760,12 @@ async def test_daily_digest_on_schedule(
     deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, llm: FakeLLM, site: FakeChannels,
     digest_llm: FakeDigestLLM, user: User,
 ) -> None:  # fmt: skip
-    llm.call(("update_settings", {"news_time": "20:00"})).say("Буду присылать в 20:00.")
-    await tg.text("присылай новости каждый день в 20:00")
+    # Время через три часа: окно отправки — час, и «20:00» совпало бы с запуском теста вечером.
+    later = (now_for(user) + dt.timedelta(hours=3)).strftime("%H:%M")
+    llm.call(("update_settings", {"news_time": later})).say(f"Буду присылать в {later}.")
+    await tg.text(f"присылай новости каждый день в {later}")
     result = llm.tool_results()[-1]
-    assert result["settings"]["news_digest"] == "20:00"
+    assert result["settings"]["news_digest"] == later
     assert "каналы для новостей ещё не выбраны" in result["note"]
     assert await jobs.send_news_digests(deps) == 0  # время не наступило
 

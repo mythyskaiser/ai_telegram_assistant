@@ -813,9 +813,12 @@ async def test_important_mail_alerts(
 async def test_mail_alerts_respect_quiet_hours_and_setting(
     deps: Deps, telegram: FakeTelegram, google: FakeGoogle, connected_user: User
 ) -> None:
+    # Тихие часы — вокруг «сейчас»: «00:00–23:59» не накрывает последнюю минуту суток.
+    now = now_for(connected_user)
     await edit_user(
-        deps, mail_alert_cursor=utcnow() - dt.timedelta(hours=1), quiet_start="00:00",
-        quiet_end="23:59",
+        deps, mail_alert_cursor=utcnow() - dt.timedelta(hours=1),
+        quiet_start=(now - dt.timedelta(hours=1)).strftime("%H:%M"),
+        quiet_end=(now + dt.timedelta(hours=1)).strftime("%H:%M"),
     )  # fmt: skip
     google.add_message("Банк <bank@example.com>", "Важное", "x", important=True)
     assert await jobs.check_important_mail(deps) == 0  # идут тихие часы

@@ -141,9 +141,19 @@ def test_short_replies_are_recognised() -> None:
 # --- путь срочного напоминания ---
 
 
+async def no_quiet_hours(deps: Deps) -> None:
+    """Выключает тихие часы: ночью предупреждения молчат, и тест зависел бы от времени запуска."""
+    async with deps.db.session() as session:
+        stored = await session.get(User, USER_ID)
+        assert stored is not None
+        stored.quiet_start = stored.quiet_end = "00:00"
+        await session.commit()
+
+
 async def test_urgent_reminder_warns_asks_and_stops_when_marked(
     deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, llm: FakeLLM, user: User
 ) -> None:
+    await no_quiet_hours(deps)
     due_local = now_for(user) + dt.timedelta(hours=3)
     llm.call(
         ("set_alarm", {"time": due_local.isoformat(), "text": REPORT, "persistent": True})

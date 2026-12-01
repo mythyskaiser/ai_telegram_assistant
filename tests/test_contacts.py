@@ -222,7 +222,10 @@ async def test_letters_come_at_night_and_without_other_mail_alerts(
         stored_user = await session.get(User, USER_ID)
         assert stored_user is not None
         # Сейчас у пользователя тихие часы, а обычные уведомления о письмах выключены.
-        users.set_quiet_hours(stored_user, "00:00-23:59", None)
+        # Окно — вокруг «сейчас»: «00:00-23:59» не накрывает последнюю минуту суток.
+        now = users.now_for(stored_user)
+        around = f"{now - dt.timedelta(hours=1):%H:%M}-{now + dt.timedelta(hours=1):%H:%M}"
+        users.set_quiet_hours(stored_user, around, None)
         stored_user.mail_alerts_enabled = False
         await session.commit()
         assert users.in_quiet_hours(stored_user)
