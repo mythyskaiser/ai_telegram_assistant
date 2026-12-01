@@ -184,10 +184,16 @@ async def test_list_changes_offer_the_screen(
         ("start_habit_tracking", {"title": "Зарядка"}),
     ).say("Всё записал.")
     await tg.text("будильник на 7, запомни код, день рождения мамы 5 марта, хочу делать зарядку")
-    # Кнопок не больше трёх, от самой уместной.
-    assert labels(answer(telegram, "Всё записал.")) == [
-        "🔁 Сделать настойчивым", "⏰ Все будильники", "🔥 Привычки",
-    ]  # fmt: skip
+    # Ответ сразу о четырёх вещах: кнопки разделов были бы каждая про одну из них, поэтому
+    # остаётся только действие над только что поставленным напоминанием.
+    assert labels(answer(telegram, "Всё записал.")) == ["🔁 Сделать настойчивым"]
+
+    # Несколько подсказок об одном — не больше трёх, от самой уместной.
+    llm.call(
+        ("set_alarm", {"time": tomorrow_at(user, 8).isoformat(), "text": "Таблетки"}),
+    ).say("Напомню.")
+    await tg.text("напомни завтра в 8 про таблетки")
+    assert labels(answer(telegram, "Напомню.")) == ["🔁 Сделать настойчивым", "⏰ Все будильники"]
 
     # Инструмент вернул ошибку (время уже прошло) — будильника нет, и кнопки к нему тоже.
     past = (now_for(user) - dt.timedelta(hours=1)).isoformat()
@@ -203,6 +209,54 @@ async def test_list_changes_offer_the_screen(
     llm.say("Привет!")
     await tg.text("привет")
     assert steps(answer(telegram, "Привет!")) == []
+
+
+async def test_section_button_only_when_the_answer_is_about_that_section(
+    deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, llm: FakeLLM, google: FakeGoogle,
+    connected_user: User,
+) -> None:  # fmt: skip
+    # Ответ целиком о заметке — кнопка раздела на месте.
+    llm.call(("save_note", {"text": "Код от домофона 4815"})).say("Записал код.")
+    await tg.text("запомни код от домофона 4815")
+    assert labels(answer(telegram, "Записал код.")) == ["📝 Заметки"]
+
+    # Ответ целиком о почте — кнопка открывает тот же экран, что и в меню.
+    google.add_message("Банк <bank@example.com>", "Выписка за ноябрь", "текст письма")
+    llm.call(("get_unread_emails", {})).say("Одно письмо от банка.")
+    await tg.text("что на почте?")
+    reply = answer(telegram, "Одно письмо от банка.")
+    assert labels(reply) == ["📬 Почта"]
+    await tg.click(steps(reply)[0].callback_data)
+    assert "Выписка за ноябрь" in telegram.last_text
+
+    # Ответ сразу о расписании, заметке и почте: заметка и почта здесь — одно из многого.
+    today = now_for(connected_user).date().isoformat()
+    llm.call(
+        ("get_calendar_events", {"date_from": today}),
+        ("save_note", {"text": "Идея для подарка: термос"}),
+        ("get_unread_emails", {}),
+    ).say("Вот расписание, заметку записал, писем одно.")
+    await tg.text("что по расписанию, запиши заметку и покажи почту")
+    assert steps(answer(telegram, "Вот расписание, заметку записал, писем одно.")) == []
+
+    # Чтение в том же разделе кнопке не мешает: ответ по-прежнему об одном.
+    llm.call(
+        ("add_to_shopping_list", {"items": [{"title": "сыр"}]}), ("get_shopping_list", {})
+    ).say("Добавил сыр, в списке только он.")
+    await tg.text("добавь сыр и покажи список")
+    assert labels(answer(telegram, "Добавил сыр, в списке только он.")) == ["🛒 Список покупок"]
+
+    # Действие над только что сделанным остаётся и в составном ответе, кнопка раздела — нет.
+    start = tomorrow_at(connected_user, 15)
+    llm.call(
+        ("create_calendar_event", {"calendar": "family", "title": "Врач",
+                                   "start": start.replace(tzinfo=None).isoformat()}),
+        ("add_to_shopping_list", {"items": [{"title": "бахилы"}]}),
+    ).say("Записал врача и добавил бахилы.")  # fmt: skip
+    await tg.text("запиши врача на завтра в 15 и добавь бахилы")
+    assert labels(answer(telegram, "Записал врача и добавил бахилы.")) == [
+        "🔔 Напомнить за час", "↩️ Отменить",
+    ]  # fmt: skip
 
 
 async def test_third_todo_offers_to_plan_the_day(

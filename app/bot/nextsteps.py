@@ -4,6 +4,11 @@
 событие — «Напомнить за час» и «Отменить», добавил третье дело — «Разложить по времени».
 Модель в этом не участвует, поэтому подсказки предсказуемы и ничего не стоят. Это кнопки,
 а не сообщения: не нужна — её просто не нажимают.
+
+Кнопки бывают двух видов. Действие над только что сделанным («Напомнить за час», «Убрать»)
+показывается всегда. Кнопка раздела («Заметки», «Почта», «Список покупок») — только когда
+ответ целиком об этом разделе. Под ответом сразу о расписании, заметке и почте одинокая
+кнопка «Заметки» была бы про одну мелочь из многих и только сбивала бы с толку.
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ from app import features
 from app.bot.keyboards import NewsCb, NextCb
 from app.db.models import User
 from app.deps import Deps
+from app.llm import routing
 from app.llm.agent import AgentReply, ToolCall
 from app.services import actions, lists
 from app.services.users import now_for
@@ -44,8 +50,12 @@ class Step:
     callback: str
 
 
+# С этого начинается название кнопки, которая открывает раздел, а не действует на сделанное.
+SCREEN_KEY = "screen:"
+
+
 def _screen(name: str, label: str) -> Step:
-    return Step(f"screen:{name}", label, NextCb(action="screen", ref=name).pack())
+    return Step(f"{SCREEN_KEY}{name}", label, NextCb(action="screen", ref=name).pack())
 
 
 def _can_remind(event: dict[str, Any], user: User, on: set[str]) -> bool:
@@ -152,12 +162,17 @@ async def suggest(deps: Deps, session: AsyncSession, user: User, reply: AgentRep
         steps.append(_screen("dates", "🎂 Все даты"))
     if "save_note" in names:
         steps.append(_screen("notes", "📝 Заметки"))
+    if "get_unread_emails" in names:
+        steps.append(_screen("mail", "📬 Почта"))
     if any(call.name == "add_news_channels" and call.result.get("added") for call in calls):
         steps.append(Step("digest_now", "📰 Сводка сейчас", NewsCb(action="digest").pack()))
     if "create_web_subscription" in names:
         steps.append(_screen("subscriptions", "🔎 Мои сводки"))
     if _viewed_only_today(calls, now_for(user).date()):
         steps.append(_screen("tomorrow", "🌅 А завтра?"))
+    if len({routing.area_of(call.name) for call in reply.calls}) > 1:
+        # Ответ сразу о нескольких вещах: кнопка раздела была бы лишь про одну из них.
+        steps = [step for step in steps if not step.key.startswith(SCREEN_KEY)]
     return steps[:MAX_BUTTONS]
 
 
