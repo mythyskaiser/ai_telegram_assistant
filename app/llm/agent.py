@@ -21,8 +21,13 @@ from app.db.models import LlmCall, User
 from app.errors import LLMError
 from app.files import Attachment
 from app.google.gateway import GoogleGateway
+from app.llm import routing
 from app.llm.prompts import SYSTEM_RULES, build_context
+from app.llm.tier import ServiceTier
 from app.llm.tools.registry import (
+    FINISHED,
+    QUICK_PARAMS,
+    REPLY,
     Confirmation,
     PortionQuestion,
     SavedFact,
@@ -57,6 +62,11 @@ def _as_dict(raw: str | None) -> dict[str, Any]:
     except ValueError:
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def _own_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Аргументы самого инструмента — без пометок «ответа вместе с действием»."""
+    return {key: value for key, value in arguments.items() if key not in QUICK_PARAMS}
 
 
 @dataclass
@@ -141,9 +151,22 @@ class Agent:
         request_timeout: float = 45.0,
         history_max_messages: int = 30,
         history_max_age: dt.timedelta = dt.timedelta(hours=3),
+        strong_model: str = "",
+        service_tier: ServiceTier | None = None,
+        repeat_after: float = 0.0,
+        quick_replies: bool = False,
     ) -> None:
+        """`strong_model` — модель для сложных просьб (см. app.llm.routing); пусто — всё делает
+        основная. `service_tier` — тариф провайдера. `repeat_after` — через сколько секунд
+        без ответа отправить тот же запрос ещё раз; 0 — не отправлять. `quick_replies` —
+        «ответ вместе с действием» (см. app.llm.tools.registry.QUICK_PARAMS).
+        """
         self._client = client
         self._model = model
+        self._strong_model = strong_model if strong_model and strong_model != model else ""
+        self._tier = service_tier or ServiceTier()
+        self._repeat_after = repeat_after
+        self._quick_replies = quick_replies
         self._registry = registry
         self._google = google
         self._weather = weather
@@ -212,21 +235,40 @@ class Agent:
         ]
         # Модель получает инструменты только тех функций, которые у человека включены.
         allowed = features.allowed_tools(user, utcnow())
-        tools = self._registry.schemas(allowed)
+        tools = self._registry.schemas(allowed, quick=self._quick_replies)
         tools_used: list[str] = []
         done: list[ToolCall] = []
         steps: list[Step] = []
         # Чтение истории завершено; не держим транзакцию открытой, пока отвечает LLM.
         await session.commit()
 
+        # Просьбу с фото или файлом сразу получает старшая модель; остальное начинает основная.
+        model = self._strong_model if attachments and self._strong_model else self._model
+        acted: set[str] = set()  # области, в которых в этом ходе уже что-то изменено
         answer: str | None = None
-        for _ in range(self._max_tool_rounds):
-            message, step = await self._complete(messages, tools, number=len(steps) + 1)
+        answered = False
+        rounds = 0
+        while rounds < self._max_tool_rounds:
+            message, step = await self._complete(
+                messages, tools, number=len(steps) + 1, model=model
+            )
             steps.append(step)
             calls = [c for c in (message.tool_calls or []) if getattr(c, "function", None)]
             if not calls:
                 answer = message.content
+                answered = True
                 break
+            names = [call.function.name for call in calls]
+            if self._strong_model and model != self._strong_model:
+                reason = routing.why_strong(names, acted)
+                if reason is not None:
+                    # Ничего из предложенного не выполнено: шаг заново решает старшая модель,
+                    # и до конца хода отвечает уже она.
+                    step.proposed = names
+                    step.handed_over = reason
+                    model = self._strong_model
+                    continue
+            rounds += 1
 
             assistant: dict[str, Any] = {
                 "role": "assistant",
@@ -244,18 +286,18 @@ class Agent:
             }
             if message.content:
                 assistant["content"] = message.content
+            asked_before = len(ctx.confirmations) + len(ctx.portion_questions)
             results = []
+            executed: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
             for call in calls:
                 tools_used.append(call.function.name)
                 output = await self._registry.execute(
                     call.function.name, call.function.arguments, ctx, allowed
                 )
                 results.append({"role": "tool", "tool_call_id": call.id, "content": output})
-                done.append(
-                    ToolCall(
-                        call.function.name, _as_dict(call.function.arguments), _as_dict(output)
-                    )
-                )
+                arguments, result = _as_dict(call.function.arguments), _as_dict(output)
+                executed.append((call.function.name, arguments, result))
+                done.append(ToolCall(call.function.name, _own_arguments(arguments), result))
                 step.calls.append(
                     ToolTrace(
                         call.function.name,
@@ -263,23 +305,32 @@ class Agent:
                         shorten(output),
                     )
                 )
+            acted |= routing.action_areas(names)
             # Изменения инструментов фиксируются сразу, чтобы блокировка записи в SQLite
             # не висела всё время следующего запроса к LLM.
             await session.commit()
+            for item in (assistant, *results):
+                messages.append(item)
+                turn.append(item)
+            quick = self._answer_with_action(executed, ctx, asked_before)
+            if quick is not None:
+                # Ответ пришёл вместе с действием, и оно прошло обычным образом: второе
+                # обращение к модели не нужно.
+                step.answered_with_action = True
+                answer = quick
+                answered = True
+                break
             if ctx.features_changed:
                 # Функцию заморозили или вернули прямо в этом ходе: дальше модель работает
                 # уже с новым набором инструментов («включи календарь и покажи завтра»).
                 ctx.features_changed = False
                 allowed = features.allowed_tools(user, utcnow())
-                tools = self._registry.schemas(allowed)
-            for item in (assistant, *results):
-                messages.append(item)
-                turn.append(item)
-        else:
+                tools = self._registry.schemas(allowed, quick=self._quick_replies)
+        if not answered:
             # Лимит шагов исчерпан: просим итог без новых вызовов инструментов.
             log.warning("пользователь %s: исчерпан лимит вызовов инструментов", user.id)
             message, step = await self._complete(
-                messages, tools, tool_choice="none", number=len(steps) + 1
+                messages, tools, tool_choice="none", number=len(steps) + 1, model=model
             )
             steps.append(step)
             answer = message.content
@@ -295,7 +346,7 @@ class Agent:
             session.add(
                 LlmCall(
                     user_id=user.id,
-                    model=self._model,
+                    model=step.model or self._model,
                     step=step.number,
                     prompt_tokens=step.usage.prompt_tokens,
                     cached_tokens=step.usage.cached_tokens,
@@ -320,6 +371,82 @@ class Agent:
             steps=steps,
         )
 
+    def _answer_with_action(
+        self,
+        executed: Sequence[tuple[str, dict[str, Any], dict[str, Any]]],
+        ctx: ToolContext,
+        asked_before: int,
+    ) -> str | None:
+        """Готовый ответ пользователю, если шаг целиком состоит из простых удачных действий.
+
+        Каждый вызов должен быть помечен моделью как завершающий, нести текст ответа и пройти
+        обычным образом (см. plain_if). Иначе возвращается None, и ответ напишет модель
+        вторым обращением, уже видя результаты. То же, если в этом шаге появились кнопки с
+        вопросом к пользователю (`asked_before` — сколько их было до шага), сменился набор
+        функций или попросили забыть разговор: обо всём этом модель заранее знать не могла.
+        """
+        if not self._quick_replies or ctx.features_changed or ctx.forget_conversation:
+            return None
+        if len(ctx.confirmations) + len(ctx.portion_questions) > asked_before:
+            return None
+        replies: list[str] = []
+        for name, arguments, result in executed:
+            plain = self._registry.plain_check(name)
+            reply = arguments.get(REPLY)
+            if plain is None or arguments.get(FINISHED) is not True:
+                return None
+            if not isinstance(reply, str) or not reply.strip():
+                return None
+            if "error" in result or not plain(result):
+                return None
+            if reply.strip() not in replies:
+                replies.append(reply.strip())
+        return "\n".join(replies) if replies else None
+
+    async def _ask(
+        self, model: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+        tool_choice: str,
+    ) -> tuple[Any, bool]:  # fmt: skip
+        """Запрос к модели со страховкой от зависания. Возвращает ответ и признак повтора.
+
+        Изредка одно обращение зависает на десятки секунд, хотя обычно занимает 2–5. Если
+        ответа нет `repeat_after` секунд, тот же запрос уходит ещё раз, и берётся ответ,
+        пришедший первым. Выполняется при этом только он, так что действие не повторится.
+        """
+
+        def send() -> Any:
+            return self._tier.create(
+                self._client, model=model, messages=messages, tools=tools, tool_choice=tool_choice
+            )
+
+        if self._repeat_after <= 0:
+            return await send(), False
+        pending: set[asyncio.Task[Any]] = {asyncio.ensure_future(send())}
+        repeated = False
+        try:
+            done, pending = await asyncio.wait(pending, timeout=self._repeat_after)
+            if not done:
+                log.warning(
+                    "LLM (%s) молчит %.0f с: отправляю запрос ещё раз и беру первый ответ",
+                    model, self._repeat_after,
+                )  # fmt: skip
+                repeated = True
+                pending.add(asyncio.ensure_future(send()))
+            error: BaseException | None = None
+            while True:
+                for task in done:
+                    failure = task.exception()
+                    if failure is None:
+                        return task.result(), repeated
+                    error = failure
+                if not pending:
+                    assert error is not None
+                    raise error
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in pending:
+                task.cancel()
+
     async def _complete(
         self,
         messages: list[dict[str, Any]],
@@ -327,6 +454,7 @@ class Agent:
         tool_choice: str = "auto",
         *,
         number: int = 1,
+        model: str | None = None,
     ) -> tuple[Any, Step]:
         """Один запрос к модели с жёстким пределом ожидания и одним повтором.
 
@@ -336,16 +464,12 @@ class Agent:
         поэтому зависшее соединение могло бы держать пользователя минутами. Здесь попытка
         обрывается целиком, а повтор идёт уже по новому соединению.
         """
+        model = model or self._model
         started = time.monotonic()
         for attempt in range(1, LLM_ATTEMPTS + 1):
             try:
                 async with asyncio.timeout(self._request_timeout):
-                    response = await self._client.chat.completions.create(
-                        model=self._model,
-                        messages=messages,  # type: ignore[arg-type]
-                        tools=tools,  # type: ignore[arg-type]
-                        tool_choice=tool_choice,  # type: ignore[arg-type]
-                    )
+                    response, repeated = await self._ask(model, messages, tools, tool_choice)
             except (TimeoutError, openai.APITimeoutError) as exc:
                 log.warning(
                     "LLM не ответила за %.0f с (попытка %d из %d)",
@@ -376,6 +500,8 @@ class Agent:
                 seconds=time.monotonic() - started,
                 usage=read_usage(response),
                 tools_offered=len(tools),
+                model=model,
+                repeated=repeated,
             )
             return response.choices[0].message, step
         raise LLMError("LLM не ответила вовремя.")  # недостижимо, нужно для проверки типов

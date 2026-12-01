@@ -7,7 +7,7 @@ from typing import Any, Literal
 from pydantic import Field
 
 from app.llm.tools.base import registry
-from app.llm.tools.registry import ToolArgs, ToolContext
+from app.llm.tools.registry import ToolArgs, ToolContext, plain_if
 
 # Имена совпадают с app.bot.screens.ScreenName; слой LLM не зависит от слоя Telegram.
 Screen = Literal[
@@ -55,6 +55,7 @@ class ShowScreenArgs(ToolArgs):
     «пришли итоги дня», «покажи утреннюю сводку», «открой настройки», «покажи список дел с
     кнопками». На обычные вопросы («что купить?», «какие планы?») отвечай сам через
     инструменты чтения. Экран придёт отдельным сообщением сразу после твоего ответа.""",
+    plain=plain_if({"status", "note"}, status="will_be_shown"),
 )
 async def get_screen(ctx: ToolContext, args: ShowScreenArgs) -> dict[str, Any]:
     if args.screen not in ctx.screens:

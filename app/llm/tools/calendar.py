@@ -10,7 +10,7 @@ from pydantic import Field
 from app.errors import AssistantError
 from app.google.calendar import CalendarEvent, CalendarService, free_slots, overlapping
 from app.llm.tools.base import CalendarKey, registry
-from app.llm.tools.registry import Confirmation, ToolArgs, ToolContext
+from app.llm.tools.registry import Confirmation, ToolArgs, ToolContext, plain_if
 from app.services import actions
 from app.timeutils import day_bounds, fmt_datetime_relative, fmt_time, localize, parse_hhmm
 
@@ -146,6 +146,7 @@ class CreateEventArgs(ToolArgs):
     """Создаёт событие в рабочем или семейном календаре, разовое или повторяющееся. Примеры:
     «Запиши встречу с врачом на завтра в 15:00 в семейный», «каждый вторник в 10:00 планёрка».
     В ответе может прийти conflicts — события, с которыми новое пересекается по времени.""",
+    plain=plain_if({"status", "event", "repeat"}, status="created"),
 )
 async def create_calendar_event(ctx: ToolContext, args: CreateEventArgs) -> dict[str, Any]:
     start = localize(args.start, ctx.tz)
@@ -202,6 +203,7 @@ class UpdateEventArgs(ToolArgs):
     """Изменяет существующее событие: переносит на другое время, меняет название, место,
     длительность или переносит в другой календарь. Передавай только то, что меняется.
     Сначала найди событие через get_calendar_events и возьми его id.""",
+    plain=plain_if({"status", "event"}, status="updated"),
 )
 async def update_calendar_event(ctx: ToolContext, args: UpdateEventArgs) -> dict[str, Any]:
     service = await ctx.google.calendar(ctx.session, ctx.user)

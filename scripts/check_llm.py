@@ -31,6 +31,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import select
 
 from app import features, menu
+from app.bot.trace import short_model
 from app.channels import ChannelReader
 from app.db.base import Database
 from app.db.models import (
@@ -51,6 +52,7 @@ from app.files import Attachment
 from app.google.gateway import GoogleGateway
 from app.google.oauth import SCOPES, GoogleOAuth, TokenCipher
 from app.llm.agent import Agent, AgentReply, create_llm_client
+from app.llm.tier import ServiceTier
 from app.llm.tools import registry
 from app.services import (
     dates,
@@ -81,7 +83,12 @@ class LLMSettings(BaseSettings):
 
     llm_base_url: str = "https://routerai.ru/api/v1"
     llm_api_key: SecretStr
-    llm_model: str = "openai/gpt-6-luna-pro"
+    # Те же настройки и значения по умолчанию, что у бота: проверяется рабочая схема целиком.
+    llm_model: str = "openai/gpt-6-luna"
+    llm_strong_model: str = "openai/gpt-6-luna-pro"
+    llm_service_tier: str = "priority"
+    llm_repeat_after: float = 20.0
+    llm_quick_replies: bool = True
     llm_timeout: float = 45.0
 
 
@@ -97,6 +104,11 @@ class World:
     prompt_tokens: int = 0
     cached_tokens: int = 0
     cost: float = 0.0
+    # Время каждого сценария и то, как часто срабатывали приёмы ускорения.
+    seconds: list[float] = field(default_factory=list)
+    handed_over: int = 0  # шагов, переданных старшей модели
+    one_request: int = 0  # ответов, написанных сразу вместе с действием
+    repeated: int = 0  # запросов, отправленных повторно из-за молчания модели
     started: dt.datetime = field(default_factory=utcnow)
 
     def local_now(self) -> dt.datetime:
@@ -816,6 +828,52 @@ async def check_proposal_waits(world: World) -> str | None:
     return None if "кофе" in pending[0].payload["title"].lower() else "название встречи потеряно"
 
 
+async def check_cheese_and_list(world: World) -> str | None:
+    """Добавить и показать — два шага: ответ вместе с действием не должен оборвать второй."""
+    async with world.db.session() as session:
+        titles = [i.title.lower() for i in await lists.get_items(session, USER_ID, "shopping")]
+    if not any("сыр" in title for title in titles):
+        return f"сыр не добавлен: {titles}"
+    if "get_shopping_list" not in world.reply.tools_used:
+        return "список не прочитан: показать его модель не могла"
+    others = [title for title in titles if "сыр" not in title]
+    missing = [title for title in others if title.split()[0][:4] not in world.reply.text.lower()]
+    return f"в ответе нет позиций списка: {missing}" if missing else None
+
+
+async def check_gift_added_and_done(world: World) -> str | None:
+    async with world.db.session() as session:
+        items = await lists.get_items(session, USER_ID, "todo", include_done=True)
+    gifts = [i for i in items if "подарок" in i.title.lower()]
+    if not gifts:
+        return "дело не добавлено"
+    return None if gifts[0].is_done else "дело добавлено, но не отмечено выполненным"
+
+
+async def check_covers_and_passport(world: World) -> str | None:
+    async with world.db.session() as session:
+        titles = [i.title.lower() for i in await lists.get_items(session, USER_ID, "shopping")]
+    if not any("бахил" in title for title in titles):
+        return f"бахилы не добавлены: {titles}"
+    found = [a for a in await _reminders(world) if "паспорт" in a.text.lower()]
+    if not found:
+        return "напоминания про паспорт нет"
+    # К этому сценарию пользователь уже «переехал»: «завтра» считается по его нынешнему поясу.
+    async with world.db.session() as session:
+        user = await session.get(User, USER_ID)
+        assert user is not None
+        zone = get_tz(user.timezone)
+    target = (utcnow().astimezone(zone) + dt.timedelta(days=1)).replace(
+        hour=14, minute=0, second=0, microsecond=0
+    )
+    when = found[-1].fire_at.astimezone(zone)
+    return (
+        None
+        if when == target
+        else f"напоминание стоит на {when:%d.%m %H:%M}, ждали {target:%d.%m %H:%M}"
+    )
+
+
 SCENARIOS = [
     Scenario("Какие у меня сегодня планы?", {"get_calendar_events"}, check_plans),
     Scenario(
@@ -1107,6 +1165,27 @@ SCENARIOS = [
         also_ok=frozenset({"remember_fact", "forget_fact"}),
         prepare=thaw_everything,
     ),
+    # --- цепочки и действия в двух областях: проверка ускорения ответа ---
+    Scenario(
+        "Добавь в покупки сыр и покажи весь список",
+        {"add_to_shopping_list"},
+        check_cheese_and_list,
+        fresh=True,
+    ),
+    Scenario(
+        "Добавь дело «купить подарок маме» и сразу отметь его выполненным",
+        {"add_todo"},
+        check_gift_added_and_done,
+        fresh=True,
+        also_ok=frozenset({"mark_todo_done"}),
+    ),
+    Scenario(
+        "Добавь в покупки бахилы и напомни завтра в 14:00 взять паспорт",
+        {"add_to_shopping_list"},
+        check_covers_and_passport,
+        fresh=True,
+        also_ok=frozenset({"set_alarm"}),
+    ),
 ]
 
 
@@ -1186,6 +1265,10 @@ async def run(first: int, last: int) -> int:
                     timeout=settings.llm_timeout,
                 ),
                 model=settings.llm_model,
+                strong_model=settings.llm_strong_model,
+                service_tier=ServiceTier(settings.llm_service_tier),
+                repeat_after=settings.llm_repeat_after,
+                quick_replies=settings.llm_quick_replies,
                 registry=registry,
                 google=GoogleGateway(oauth, http),
                 weather=WeatherService(http),
@@ -1245,7 +1328,14 @@ async def run(first: int, last: int) -> int:
                 await session.commit()
 
             world = World(db=db, google=google)
-            print(f"Модель: {settings.llm_model} · {settings.llm_base_url}\n")
+            strong = settings.llm_strong_model
+            print(
+                f"Модель: {settings.llm_model}"
+                + (f" (сложные просьбы — {strong})" if strong else "")
+                + f" · {settings.llm_base_url}\n"
+                f"Тариф: {settings.llm_service_tier or 'обычный'} · ответ вместе с действием: "
+                f"{'да' if settings.llm_quick_replies else 'нет'}\n"
+            )
             for number, scenario in enumerate(SCENARIOS, start=1):
                 if first <= number <= last:
                     failures += not await play(number, scenario, agent, world)
@@ -1259,6 +1349,13 @@ async def run(first: int, last: int) -> int:
             f"Обращений к модели: {world.calls}, в среднем {world.prompt_tokens // world.calls} "
             f"токенов на запрос, из кеша {cached:.0f}%. Стоимость прогона: {world.cost:.2f} ₽, "
             f"в среднем {world.cost / total:.3f} ₽ на сценарий."
+        )
+        times = sorted(world.seconds)
+        print(
+            f"Время ответа: половина сценариев быстрее {times[len(times) // 2]:.1f} с, девять из "
+            f"десяти — быстрее {times[int(len(times) * 0.9) - 1]:.1f} с, самый долгий "
+            f"{times[-1]:.1f} с. Ответов вместе с действием: {world.one_request}, шагов передано "
+            f"старшей модели: {world.handed_over}, запросов повторено: {world.repeated}."
         )
     return 1 if failures else 0
 
@@ -1303,17 +1400,29 @@ async def play(number: int, scenario: Scenario, agent: Agent, world: World) -> b
     world.prompt_tokens += sum(step.usage.prompt_tokens for step in steps)
     world.cached_tokens += sum(step.usage.cached_tokens for step in steps)
     world.cost += cost
+    world.seconds.append(elapsed)
+    world.handed_over += sum(step.handed_over is not None for step in steps)
+    world.one_request += sum(step.answered_with_action for step in steps)
+    world.repeated += sum(step.repeated for step in steps)
     answer = " ".join(world.reply.text.split())
     print(f"{'✗' if problem else '✓'} {number:>2}. {scenario.title}")
     print(f"      инструменты: {used} · {elapsed:.1f} с · {cost:.3f} ₽")
     if DETAILS:
-        # По шагам: сколько токенов запроса взято из кеша и сколько ответа ушло на размышления.
+        # По шагам: какая модель отвечала, сколько токенов запроса взято из кеша и сколько
+        # ответа ушло на размышления.
         for step in steps:
             usage = step.usage
+            notes = [
+                f"передано старшей: {step.handed_over}" if step.handed_over else "",
+                "ответ вместе с действием" if step.answered_with_action else "",
+                "запрос повторён" if step.repeated else "",
+            ]
             print(
-                f"      шаг {step.number}: запрос {usage.prompt_tokens} (из кеша "
-                f"{usage.cached_tokens}), ответ {usage.completion_tokens} (размышления "
-                f"{usage.reasoning_tokens}), {usage.cost or 0:.3f} ₽, {step.seconds:.1f} с"
+                f"      шаг {step.number} [{short_model(step.model)}]: запрос "
+                f"{usage.prompt_tokens} (из кеша {usage.cached_tokens}), ответ "
+                f"{usage.completion_tokens} (размышления {usage.reasoning_tokens}), "
+                f"{usage.cost or 0:.3f} ₽, {step.seconds:.1f} с"
+                + "".join(f" · {note}" for note in notes if note)
             )
     print(f"      ответ: {answer[:260]}{'…' if len(answer) > 260 else ''}")
     if problem:

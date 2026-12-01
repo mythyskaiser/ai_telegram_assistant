@@ -10,7 +10,7 @@ from app.channels import ChannelError
 from app.db.models import NewsChannel
 from app.errors import AssistantError
 from app.llm.tools.base import registry
-from app.llm.tools.registry import NoArgs, ToolArgs, ToolContext
+from app.llm.tools.registry import NoArgs, ToolArgs, ToolContext, plain_if
 from app.services import news
 
 NEWS_OFF = "новости из каналов на этом боте выключены"
@@ -101,11 +101,12 @@ async def remove_news_channels(ctx: ToolContext, args: ChannelsArgs) -> dict[str
 
 @registry.tool(
     "make_news_digest",
-    """Запускает подготовку сводки новостей из каналов пользователя: статья с новостями за
-    время с прошлой сводки, но не больше суток, где одинаковые новости из разных каналов
-    склеены в одну. Сводка готовится около минуты и придёт отдельным сообщением со ссылкой
-    на статью. Вызывай только по прямой просьбе («что нового в каналах?», «сделай сводку
-    новостей», «какие новости?»): сводка платная, и в сутки их немного.""",
+    """Запускает подготовку сводки новостей из каналов пользователя: новости за время с
+    прошлой сводки, но не больше суток, где одинаковые новости из разных каналов склеены в
+    одну. Сводка готовится около минуты и придёт отдельным сообщением. Вызывай только по
+    прямой просьбе («что нового в каналах?», «сделай сводку новостей», «какие новости?»):
+    сводка платная, и в сутки их немного.""",
+    plain=plain_if({"status", "note"}, status="started"),
 )
 async def make_news_digest(ctx: ToolContext, args: NoArgs) -> dict[str, Any]:
     _reader(ctx)

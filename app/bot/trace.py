@@ -31,6 +31,11 @@ def _clip(text: str) -> str:
     return text if len(text) <= TEXT_LIMIT else text[: TEXT_LIMIT - 1] + "…"
 
 
+def short_model(model: str) -> str:
+    """«openai/gpt-6-luna» → «gpt-6-luna»: поставщик в следе не нужен."""
+    return model.rsplit("/", 1)[-1]
+
+
 def format_trace(steps: Sequence[Step]) -> str:
     seconds = sum(step.seconds for step in steps)
     cost = total_cost(list(steps))
@@ -40,7 +45,10 @@ def format_trace(steps: Sequence[Step]) -> str:
     blocks = [head]
     for step in steps:
         usage = step.usage
-        line = f"<b>Шаг {step.number}</b> · {step.seconds:.1f} с"
+        line = f"<b>Шаг {step.number}</b>"
+        if step.model:
+            line += f" · {_esc(short_model(step.model))}"
+        line += f" · {step.seconds:.1f} с"
         if usage.prompt_tokens:
             line += f" · запрос {_number(usage.prompt_tokens)} ток."
             if usage.cached_tokens:
@@ -51,12 +59,22 @@ def format_trace(steps: Sequence[Step]) -> str:
         if usage.cost is not None:
             line += f" · {usage.cost:.3f} ₽"
         lines = [line]
-        if step.calls:
+        if step.repeated:
+            lines.append("Ответа долго не было: запрос отправлен ещё раз, взят первый ответ.")
+        if step.handed_over:
+            # Основная модель предложила вызовы, но выполнять их бот не стал.
+            lines.append(
+                f"Предложил: <code>{_esc(', '.join(step.proposed))}</code> — не выполнено. "
+                f"Решение передано старшей модели: {_esc(step.handed_over)}."
+            )
+        elif step.calls:
             lines.append(f"Выбрал из {step.tools_offered} инструментов:")
             for call in step.calls:
                 arguments = "" if call.arguments in ("{}", "") else _clip(call.arguments)
                 lines.append(f"• <code>{_esc(call.name)}({_esc(arguments)})</code>")
                 lines.append(f"  получил: {_esc(_clip(call.result))}")
+            if step.answered_with_action:
+                lines.append("Ответ написан сразу, вместе с действием: второго обращения не было.")
         else:
             lines.append("Инструменты не понадобились — ответил пользователю.")
         blocks.append("\n".join(lines))

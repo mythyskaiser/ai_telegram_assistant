@@ -20,10 +20,14 @@ from openai import AsyncOpenAI
 
 from app.channels import Post
 from app.errors import LLMError
+from app.llm.tier import ServiceTier
 
 log = logging.getLogger(__name__)
 
 # Сколько знаков одного поста уходит в модель: суть новости всегда в начале.
+# Сбой связи или провайдера не должен стоить человеку всей сводки: запрос повторяется.
+ATTEMPTS = 2
+RETRY_PAUSE = 2.0
 POST_CHARS = 700
 MAX_TITLE = 140
 MAX_SUMMARY = 700
@@ -128,12 +132,19 @@ def parse_stories(raw: str, posts: Sequence[Post], max_stories: int) -> list[Sto
 
 class DigestBuilder:
     def __init__(
-        self, client: AsyncOpenAI, *, model: str, timeout: float = 180.0, max_stories: int = 60
+        self,
+        client: AsyncOpenAI,
+        *,
+        model: str,
+        timeout: float = 180.0,
+        max_stories: int = 60,
+        service_tier: ServiceTier | None = None,
     ) -> None:
         self._client = client
         self._model = model
         self._timeout = timeout
         self._max_stories = max_stories
+        self._tier = service_tier or ServiceTier()
 
     async def build(self, posts: Sequence[Post], titles: Mapping[str, str]) -> Digest:
         """Собирает сюжеты из постов. `titles` — названия каналов по их именам."""
@@ -148,14 +159,25 @@ class DigestBuilder:
             # Сводка пишется дольше обычного ответа: у неё свой предел ожидания.
             "timeout": self._timeout,
         }
-        try:
-            async with asyncio.timeout(self._timeout):
-                response = await self._client.chat.completions.create(**request)
-        except (TimeoutError, openai.APITimeoutError) as exc:
-            raise LLMError("Модель не успела собрать сводку. Попробуй ещё раз позже.") from exc
-        except openai.APIError as exc:
-            log.error("сводка новостей: ошибка модели: %s", exc)
-            raise LLMError("Модель сейчас недоступна, сводку собрать не получилось.") from exc
+        response = None
+        for attempt in range(1, ATTEMPTS + 1):
+            try:
+                async with asyncio.timeout(self._timeout):
+                    response = await self._tier.create(self._client, **request)
+                break
+            except (TimeoutError, openai.APITimeoutError) as exc:
+                # Сводка и так ждёт минуты: второй раз столько же человек ждать не станет.
+                raise LLMError("Модель не успела собрать сводку. Попробуй ещё раз позже.") from exc
+            except openai.APIError as exc:
+                log.warning(
+                    "сводка новостей: ошибка модели (попытка %d из %d): %s", attempt, ATTEMPTS, exc
+                )
+                if attempt == ATTEMPTS:
+                    raise LLMError(
+                        "Модель сейчас недоступна, сводку собрать не получилось."
+                    ) from exc
+                await asyncio.sleep(RETRY_PAUSE)
+        assert response is not None
         if not response.choices or not response.choices[0].message.content:
             raise LLMError("Модель вернула пустую сводку.")
         stories = parse_stories(response.choices[0].message.content, posts, self._max_stories)

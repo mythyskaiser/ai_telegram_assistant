@@ -10,7 +10,7 @@ from pydantic import Field
 from app.db.models import Reminder
 from app.errors import AssistantError
 from app.llm.tools.base import registry
-from app.llm.tools.registry import NoArgs, ToolArgs, ToolContext
+from app.llm.tools.registry import NoArgs, ToolArgs, ToolContext, plain_if
 from app.services import nagging, reminders
 from app.services.nagging import NagError
 from app.services.reminders import Repeat
@@ -38,7 +38,8 @@ def alarm_to_dict(alarm: Reminder, ctx: ToolContext) -> dict[str, Any]:
 class SetAlarmArgs(ToolArgs):
     time: dt.datetime = Field(
         description="Когда сработать, местное время пользователя, например 2026-11-28T07:00. "
-        "Если названо только время и сегодня оно уже прошло — ставь на завтра."
+        "Если названо только время: сегодня оно ещё не наступило — ставь на сегодня (ночью тоже: "
+        "в 03:00 «на 7:00» — это через четыре часа), уже прошло — на завтра."
     )
     text: str = Field(
         default="Будильник",
@@ -88,6 +89,7 @@ class SetAlarmArgs(ToolArgs):
     напоминай выпить лекарство, пока не отмечу». Напоминание привычки («хочу каждый день
     делать зарядку, напоминай в 7:15») задаётся в start_habit_tracking — будильник для него
     не ставь.""",
+    plain=plain_if({"status", "alarm"}, status="set"),
 )
 async def set_alarm(ctx: ToolContext, args: SetAlarmArgs) -> dict[str, Any]:
     fire_at = localize(args.time, ctx.tz)
@@ -162,6 +164,7 @@ class CancelAlarmArgs(ToolArgs):
     "cancel_alarm",
     """Отменяет будильник или напоминание либо отмечает настойчивое напоминание сделанным
     (done). Если id неизвестен, сначала вызови list_alarms.""",
+    plain=plain_if({"status", "alarm"}, status="cancelled"),
 )
 async def cancel_alarm(ctx: ToolContext, args: CancelAlarmArgs) -> dict[str, Any]:
     if args.done:

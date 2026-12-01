@@ -26,6 +26,7 @@ from app.google.gateway import GoogleGateway
 from app.google.oauth import GoogleOAuth, TokenCipher
 from app.llm.agent import Agent, create_llm_client
 from app.llm.digest import DigestBuilder
+from app.llm.tier import ServiceTier
 from app.llm.tools import registry
 from app.llm.tools.registry import ToolLimits
 from app.llm.websearch import WebSearch
@@ -58,9 +59,14 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         api_key=settings.llm_api_key.get_secret_value(),
         timeout=settings.llm_timeout,
     )
+    tier = ServiceTier(settings.llm_service_tier)
     agent = Agent(
         client,
         model=settings.llm_model,
+        strong_model=settings.llm_strong_model,
+        service_tier=tier,
+        repeat_after=settings.llm_repeat_after,
+        quick_replies=settings.llm_quick_replies,
         registry=registry,
         google=google,
         weather=weather,
@@ -90,7 +96,9 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         if settings.web_search_enabled
         else None,
         channels=channels,
-        digest=DigestBuilder(client, model=settings.news_model, timeout=settings.news_timeout)
+        digest=DigestBuilder(
+            client, model=settings.news_model, timeout=settings.news_timeout, service_tier=tier
+        )
         if settings.news_enabled
         else None,
         telegraph=Telegraph(http, proxy=settings.telegraph_proxy)
@@ -109,6 +117,17 @@ def build_bot(settings: Settings) -> Bot:
         # Предпросмотр ссылок выключен: под ответами из интернета он занимал бы пол-экрана.
         default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True),
     )
+
+
+def _models_line(settings: Settings) -> str:
+    """Чем отвечает бот — одной строкой для журнала запуска."""
+    line = settings.llm_model
+    strong = settings.llm_strong_model
+    if strong and strong != settings.llm_model:
+        line += f" (сложные просьбы — {strong})"
+    if settings.llm_service_tier:
+        line += f", тариф {settings.llm_service_tier}"
+    return line
 
 
 async def _warm_up_stt(stt: Transcriber) -> None:
@@ -197,7 +216,7 @@ async def run(settings: Settings | None = None, *, handle_signals: bool = True) 
                 # Модель речи готовится в фоне, чтобы первое голосовое не ждало её загрузки.
                 warm_up = asyncio.create_task(_warm_up_stt(deps.stt))
 
-            log.info("бот @%s запущен, модель %s", me.username, settings.llm_model)
+            log.info("бот @%s запущен, модель %s", me.username, _models_line(settings))
             await build_dispatcher(deps).start_polling(bot, handle_signals=handle_signals)
         finally:
             if warm_up is not None:

@@ -12,7 +12,7 @@ from pydantic import Field
 
 from app.errors import AssistantError
 from app.llm.tools.base import registry
-from app.llm.tools.registry import NoArgs, SavedFact, ToolArgs, ToolContext
+from app.llm.tools.registry import NoArgs, SavedFact, ToolArgs, ToolContext, plain_if
 from app.services import facts
 from app.services.facts import MAX_FACT_LENGTH, MAX_FACTS, MemoryFull
 
@@ -34,6 +34,7 @@ class RememberArgs(ToolArgs):
     учёбу, цели. Один вызов — один факт. Не сохраняй: разовые события и задачи; то, что ты в
     этом же ответе записываешь в календарь, список, привычки или важные даты (дублировать не
     нужно); то, что уже есть среди известных фактов; пароли, коды и номера карт.""",
+    plain=plain_if({"status", "fact"}, status="saved"),
 )
 async def remember_fact(ctx: ToolContext, args: RememberArgs) -> dict[str, Any]:
     try:
@@ -59,6 +60,7 @@ class ForgetArgs(ToolArgs):
     "forget_fact",
     """Удаляет факт о пользователе: когда он просит что-то забыть или факт устарел («я
     переехал», «больше не работаю там»). Устаревший факт сначала удали, затем сохрани новый.""",
+    plain=plain_if({"status", "fact"}, status="forgotten"),
 )
 async def forget_fact(ctx: ToolContext, args: ForgetArgs) -> dict[str, Any]:
     fact = await facts.remove(ctx.session, ctx.user.id, args.fact_id)

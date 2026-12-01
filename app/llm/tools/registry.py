@@ -121,6 +121,49 @@ class ToolContext:
 
 
 ToolHandler = Callable[[ToolContext, Any], Awaitable[dict[str, Any]]]
+# Проверка результата инструмента: True — обычный успех, о котором нечего добавить.
+PlainCheck = Callable[[dict[str, Any]], bool]
+
+# «Ответ вместе с действием». Простым действиям бот добавляет два параметра: модель сразу
+# помечает, закончена ли просьба, и пишет ответ пользователю. Если всё прошло обычным образом,
+# бот отправляет этот ответ и не обращается к модели второй раз. Проверено на живой модели
+# 1 декабря 2026 года: обе модели верно пометили конец в 9 просьбах из 9, включая цепочки,
+# где после первого действия нужно второе.
+FINISHED = "finished"
+REPLY = "reply"
+QUICK_PARAMS: dict[str, dict[str, Any]] = {
+    FINISHED: {
+        "type": "boolean",
+        "description": "true — после вызовов этого шага просьба выполнена полностью; false — "
+        "понадобятся ещё вызовы инструментов или уточнение у пользователя.",
+    },
+    REPLY: {
+        "type": "string",
+        "description": "Короткий ответ пользователю на случай, если вызов пройдёт успешно, — "
+        "так, как будто действие уже выполнено. Нужен, только когда finished = true.",
+    },
+}
+
+
+def plain_if(
+    keys: Collection[str], *, status: str | None = None, filled: str | None = None
+) -> PlainCheck:
+    """Обычный успех — это результат только из ожидаемых полей.
+
+    Любое другое поле (предупреждение, «уже было в списке», «не найдено», подсказка) значит,
+    что пользователю нужно сказать больше, чем модель могла знать заранее. `status` —
+    значение поля status, `filled` — поле, которое не должно быть пустым.
+    """
+    allowed = frozenset(keys)
+
+    def check(result: dict[str, Any]) -> bool:
+        if status is not None and result.get("status") != status:
+            return False
+        if not set(result) <= allowed:
+            return False
+        return filled is None or bool(result.get(filled))
+
+    return check
 
 
 @dataclass(frozen=True)
@@ -129,14 +172,23 @@ class Tool:
     description: str
     args_model: type[ToolArgs]
     handler: ToolHandler
+    # Задана — инструмент годится для «ответа вместе с действием».
+    plain: PlainCheck | None = None
 
-    def schema(self) -> dict[str, Any]:
+    def schema(self, *, quick: bool = False) -> dict[str, Any]:
+        parameters = simplify_schema(self.args_model.model_json_schema())
+        if quick and self.plain is not None:
+            parameters = {
+                **parameters,
+                "properties": {**parameters.get("properties", {}), **QUICK_PARAMS},
+                "required": [*parameters.get("required", []), FINISHED],
+            }
         return {
             "type": "function",
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": simplify_schema(self.args_model.model_json_schema()),
+                "parameters": parameters,
             },
         }
 
@@ -145,14 +197,22 @@ class ToolRegistry:
     def __init__(self) -> None:
         self._tools: dict[str, Tool] = {}
 
-    def tool(self, name: str, description: str) -> Callable[[ToolHandler], ToolHandler]:
-        """Декоратор регистрации. Модель аргументов берётся из аннотации параметра `args`."""
+    def tool(
+        self, name: str, description: str, *, plain: PlainCheck | None = None
+    ) -> Callable[[ToolHandler], ToolHandler]:
+        """Декоратор регистрации. Модель аргументов берётся из аннотации параметра `args`.
+
+        `plain` — проверка «обычного успеха»: с ней инструмент участвует в «ответе вместе с
+        действием» (см. QUICK_PARAMS).
+        """
 
         def decorator(handler: ToolHandler) -> ToolHandler:
             args_model = get_type_hints(handler).get("args", NoArgs)
             if name in self._tools:
                 raise ValueError(f"инструмент {name} уже зарегистрирован")
-            self._tools[name] = Tool(name, " ".join(description.split()), args_model, handler)
+            self._tools[name] = Tool(
+                name, " ".join(description.split()), args_model, handler, plain
+            )
             return handler
 
         return decorator
@@ -161,14 +221,22 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return list(self._tools)
 
-    def schemas(self, allowed: Collection[str] | None = None) -> list[dict[str, Any]]:
+    def plain_check(self, name: str) -> PlainCheck | None:
+        """Проверка «обычного успеха» инструмента; None — он всегда требует второго обращения."""
+        tool = self._tools.get(name)
+        return tool.plain if tool is not None else None
+
+    def schemas(
+        self, allowed: Collection[str] | None = None, *, quick: bool = False
+    ) -> list[dict[str, Any]]:
         """Описания инструментов для модели в порядке регистрации.
 
         `allowed` — названия инструментов включённых функций; None — все. Порядок от набора
-        не зависит: он влияет на поведение модели и на кеш запроса у провайдера.
+        не зависит: он влияет на поведение модели и на кеш запроса у провайдера. `quick` —
+        добавить простым действиям параметры «ответа вместе с действием».
         """
         return [
-            tool.schema()
+            tool.schema(quick=quick)
             for tool in self._tools.values()
             if allowed is None or tool.name in allowed
         ]
@@ -192,7 +260,11 @@ class ToolRegistry:
             # Модель не получала этот инструмент, но могла вспомнить его из истории диалога.
             return _dump({"error": "эта функция сейчас выключена у пользователя"})
         try:
-            args = tool.args_model.model_validate(json.loads(raw_arguments or "{}"))
+            raw = json.loads(raw_arguments or "{}")
+            if isinstance(raw, dict):
+                # Параметры «ответа вместе с действием» читает агент, инструменту они не нужны.
+                raw = {key: value for key, value in raw.items() if key not in QUICK_PARAMS}
+            args = tool.args_model.model_validate(raw)
         except (ValidationError, ValueError) as exc:
             return _dump({"error": f"некорректные аргументы: {_validation_text(exc)}"})
 

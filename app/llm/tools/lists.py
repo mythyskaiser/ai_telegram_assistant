@@ -10,7 +10,7 @@ from pydantic import Field
 from app.db.models import ShoppingItem
 from app.errors import AssistantError
 from app.llm.tools.base import registry
-from app.llm.tools.registry import NoArgs, ToolArgs, ToolContext
+from app.llm.tools.registry import NoArgs, ToolArgs, ToolContext, plain_if
 from app.services import lists
 from app.services.lists import Item, ListKind, NewItem, Resolution
 
@@ -104,6 +104,18 @@ class AddShoppingArgs(ToolArgs):
     items: list[ShoppingEntry] = Field(min_length=1, max_length=50)
 
 
+# Когда об исходе нечего добавить к готовому ответу модели (см. plain_if): всё названное
+# добавлено, отмечено или убрано, ничего не оказалось лишним, ненайденным или неоднозначным.
+_ADDED = plain_if({"added"}, filled="added")
+_DONE = plain_if({"done"}, filled="done")
+
+
+def _removed(result: dict[str, Any]) -> bool:
+    if not set(result) <= {"removed", "removed_done_count"}:
+        return False
+    return bool(result.get("removed") or result.get("removed_done_count"))
+
+
 @registry.tool(
     "get_shopping_list",
     "Возвращает текущий список покупок: то, что ещё нужно купить.",
@@ -116,6 +128,7 @@ async def get_shopping_list(ctx: ToolContext, args: NoArgs) -> dict[str, Any]:
     "add_to_shopping_list",
     """Добавляет одну или несколько позиций в список покупок. Каждую позицию передавай
     отдельным элементом: «молоко, хлеб и яйца» — это три элемента.""",
+    plain=_ADDED,
 )
 async def add_to_shopping_list(ctx: ToolContext, args: AddShoppingArgs) -> dict[str, Any]:
     return await _add(ctx, "shopping", [NewItem(i.title, quantity=i.quantity) for i in args.items])
@@ -124,6 +137,7 @@ async def add_to_shopping_list(ctx: ToolContext, args: AddShoppingArgs) -> dict[
 @registry.tool(
     "mark_shopping_done",
     "Отмечает позиции списка покупок купленными («купил молоко и хлеб»).",
+    plain=_DONE,
 )
 async def mark_shopping_done(ctx: ToolContext, args: SelectArgs) -> dict[str, Any]:
     return await _mark_done(ctx, "shopping", args)
@@ -133,6 +147,7 @@ async def mark_shopping_done(ctx: ToolContext, args: SelectArgs) -> dict[str, An
     "remove_from_shopping_list",
     """Удаляет позиции из списка покупок без отметки о покупке («убери сыр, он не нужен»)
     или очищает все уже купленные (all_done).""",
+    plain=_removed,
 )
 async def remove_from_shopping_list(ctx: ToolContext, args: RemoveArgs) -> dict[str, Any]:
     return await _remove(ctx, "shopping", args)
@@ -171,12 +186,13 @@ async def get_todo_list(ctx: ToolContext, args: GetTodoArgs) -> dict[str, Any]:
     """Добавляет дела в список дел. Это задачи без точного времени («позвонить в банк»).
     Если нужно напомнить в конкретное время — дополнительно поставь set_alarm. Встречи со
     временем записывай в календарь, а не сюда.""",
+    plain=_ADDED,
 )
 async def add_todo(ctx: ToolContext, args: AddTodoArgs) -> dict[str, Any]:
     return await _add(ctx, "todo", [NewItem(i.title, due_date=i.due_date) for i in args.items])
 
 
-@registry.tool("mark_todo_done", "Отмечает дела выполненными («я позвонил в банк»).")
+@registry.tool("mark_todo_done", "Отмечает дела выполненными («я позвонил в банк»).", plain=_DONE)
 async def mark_todo_done(ctx: ToolContext, args: SelectArgs) -> dict[str, Any]:
     return await _mark_done(ctx, "todo", args)
 
@@ -184,6 +200,7 @@ async def mark_todo_done(ctx: ToolContext, args: SelectArgs) -> dict[str, Any]:
 @registry.tool(
     "remove_todo",
     "Удаляет дела из списка без отметки о выполнении или очищает все выполненные (all_done).",
+    plain=_removed,
 )
 async def remove_todo(ctx: ToolContext, args: RemoveArgs) -> dict[str, Any]:
     return await _remove(ctx, "todo", args)

@@ -9,7 +9,7 @@ from pydantic import Field
 from app.db.models import Note
 from app.errors import AssistantError
 from app.llm.tools.base import registry
-from app.llm.tools.registry import ToolArgs, ToolContext
+from app.llm.tools.registry import ToolArgs, ToolContext, plain_if
 from app.services import notes
 
 
@@ -33,6 +33,7 @@ class SaveNoteArgs(ToolArgs):
     "save_note",
     """Сохраняет заметку: факт, который пользователь просит запомнить («запомни, что…»,
     «запиши номер брони…»). Не используй для дел и покупок — для них есть свои списки.""",
+    plain=plain_if({"status", "note"}, status="saved"),
 )
 async def save_note(ctx: ToolContext, args: SaveNoteArgs) -> dict[str, Any]:
     note = await notes.add(ctx.session, ctx.user.id, args.text)
@@ -62,7 +63,9 @@ class DeleteNoteArgs(ToolArgs):
     note_id: int = Field(description="id заметки из find_notes.")
 
 
-@registry.tool("delete_note", "Удаляет заметку по id.")
+@registry.tool(
+    "delete_note", "Удаляет заметку по id.", plain=plain_if({"status", "note"}, status="deleted")
+)
 async def delete_note(ctx: ToolContext, args: DeleteNoteArgs) -> dict[str, Any]:
     note = await notes.remove(ctx.session, ctx.user.id, args.note_id)
     if note is None:
