@@ -30,7 +30,7 @@ from app.timeutils import utcnow
 
 log = logging.getLogger(__name__)
 
-_TAG_RE = re.compile(r"</?(?:b|i|s|u|code|pre|a)(?:\s[^>]*)?>")
+_TAG_RE = re.compile(r"</?(?:b|i|s|u|code|pre|a|blockquote)(?:\s[^>]*)?>")
 
 Markup = InlineKeyboardMarkup | ReplyKeyboardMarkup | ReplyKeyboardRemove | None
 

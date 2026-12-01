@@ -34,8 +34,10 @@ Node = str | dict[str, Any]
 class TelegraphError(AssistantError):
     """Telegraph недоступен или не принял страницу."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, unreachable: bool = False) -> None:
         self.code = code
+        # Сервис не ответил ни по одному адресу — в отличие от отказа, это может пройти само.
+        self.unreachable = unreachable
         super().__init__(f"Telegraph не принял запрос: {code}")
 
 
@@ -98,7 +100,7 @@ class Telegraph:
                 raise TelegraphError(str(error or f"HTTP {response.status_code}"))
             result = payload.get("result")
             return result if isinstance(result, dict) else {}
-        raise TelegraphError(f"сервис не отвечает ({'; '.join(problems)})")
+        raise TelegraphError(f"сервис не отвечает ({'; '.join(problems)})", unreachable=True)
 
     async def create_account(self, short_name: str, author_name: str) -> str:
         """Заводит учётную запись и возвращает её токен."""

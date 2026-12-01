@@ -1,7 +1,13 @@
-"""Сводка новостей из каналов: сбор постов, статья в Telegraph и сообщение пользователю.
+"""Сводка новостей из каналов: сбор постов, сообщение пользователю и статья в Telegraph.
 
-Сводка готовится около минуты, поэтому работает в фоне: бот сразу отвечает, что взялся,
-а готовую статью присылает отдельным сообщением.
+Сводка готовится около минуты, поэтому работает в фоне: бот сразу отвечает, что взялся, а
+готовую сводку присылает отдельным сообщением.
+
+Сама сводка приходит в чат целиком и читается без перехода по ссылкам: заголовки на виду,
+подробности — в раскрывающихся блоках. Статья с картинками — дополнение. Она публикуется уже
+после отправки сводки, и ссылка приходит, только если страница создана. Так сделано потому,
+что Telegraph закрыт у части провайдеров: раньше сводка зависела от него, и сбой публикации
+выглядел как сбой всей сводки.
 """
 
 from __future__ import annotations
@@ -41,8 +47,16 @@ Source = Literal["request", "schedule"]
 ARTICLE_BUDGET = MAX_CONTENT_BYTES - 4 * 1024
 # Ссылок на источники у одного сюжета: по одной на канал.
 MAX_STORY_LINKS = 4
-# Сколько заголовков показать прямо в сообщении, рядом со ссылкой на статью.
+# Сколько заголовков показать в сообщении на виду, над раскрывающимися блоками.
 HEADLINES_IN_MESSAGE = 5
+# Сколько знаков разметки помещается в одно сообщение сводки (предел Telegram — 4096 знаков
+# текста) и сколько сообщений она занимает самое большее.
+CHUNK_CHARS = 3500
+MAX_DIGEST_MESSAGES = 4
+# Публикация статьи: столько попыток и такие паузы между ними, секунды. Повторяются только
+# попытки, на которые сервис не ответил; его отказ (например, FLOOD_WAIT) повтором не лечится.
+PUBLISH_ATTEMPTS = 3
+PUBLISH_PAUSES = (2.0, 5.0)
 # Не меньше стольких постов берётся из каждого канала, сколько бы каналов ни было.
 MIN_POSTS_PER_CHANNEL = 20
 
@@ -52,7 +66,7 @@ NO_CHANNELS = (
     "Напиши, например: «хочу видеть новости из @durov и @telegram» — подойдёт @имя канала "
     "или ссылка на него. Читать можно только публичные каналы."
 )
-STARTED = "📰 Собираю новости из каналов — пришлю статью примерно через минуту."
+STARTED = "📰 Собираю новости из каналов — пришлю примерно через минуту."
 ALREADY_RUNNING = "📰 Сводка уже готовится — пришлю, как только будет готова."
 NO_NEW_POSTS = "📰 Новых постов в твоих каналах {period} не было."
 FAILED = "📰 Не получилось собрать сводку: {reason}"
@@ -166,37 +180,65 @@ def _failed_line(failed: Sequence[str]) -> str:
     return f"\n\n<i>Не удалось прочитать: {esc(', '.join(failed))}.</i>" if failed else ""
 
 
-def format_message(
-    label: str, counts: str, article: Article, url: str, failed: Sequence[str]
-) -> str:
-    """Короткое сообщение со ссылкой на статью и главными заголовками."""
-    headlines = "\n".join(f"• {esc(s.title)}" for s in article.main[:HEADLINES_IN_MESSAGE])
-    return (
-        f"📰 <b>Новости {esc(label)}</b>\n{counts}\n\n{headlines}\n\n"
-        f'📖 <a href="{html.escape(url, quote=True)}">Читать статью</a>{_failed_line(failed)}'
+def _story_block(story: Story, titles: Mapping[str, str]) -> str:
+    """Сюжет для чата: заголовок, пересказ и ссылки на исходные посты — по одной на канал."""
+    first: dict[str, Post] = {}
+    for post in story.posts:
+        first.setdefault(post.channel, post)
+    links = ", ".join(
+        f'<a href="{html.escape(post.url, quote=True)}">{esc(titles.get(channel, channel))}</a>'
+        for channel, post in list(first.items())[:MAX_STORY_LINKS]
     )
+    return f"<b>{esc(story.title)}</b>\n{esc(story.summary)} <i>{links}</i>"
 
 
-def format_fallback(
+def format_digest(
     label: str,
     counts: str,
     article: Article,
     titles: Mapping[str, str],
     failed: Sequence[str],
-) -> str:
-    """Главное прямо в чате — на случай, когда статью опубликовать не удалось."""
-    lines = [f"📰 <b>Новости {esc(label)}</b>\n{counts}"]
+) -> list[str]:
+    """Сводка для чата — по одному тексту на сообщение.
+
+    В первом сообщении — шапка и главные заголовки, под ними раскрывающийся блок с
+    пересказами; что не поместилось, идёт следующими сообщениями такими же блоками. Свёрнутый
+    блок занимает три строки, так что длинная сводка не заливает чат, а читается целиком
+    прямо в нём.
+    """
+    head = f"📰 <b>Новости {esc(label)}</b>\n{counts}"
+    headlines = "\n".join(f"• {esc(s.title)}" for s in article.main[:HEADLINES_IN_MESSAGE])
+    top = f"{head}\n\n{headlines}\n\n"
+    chunks: list[list[str]] = [[]]
+    used, budget, shown = 0, CHUNK_CHARS - len(top), 0
     for story in article.main:
-        first: dict[str, Post] = {}
-        for post in story.posts:
-            first.setdefault(post.channel, post)
-        links = ", ".join(
-            f'<a href="{html.escape(post.url, quote=True)}">{esc(titles.get(channel, channel))}</a>'
-            for channel, post in list(first.items())[:MAX_STORY_LINKS]
-        )
-        lines.append(f"<b>{esc(story.title)}</b>\n{esc(story.summary)} <i>{links}</i>")
-    lines.append("<i>Страницу со статьёй создать не удалось, поэтому присылаю главное сюда.</i>")
-    return "\n\n".join(lines) + _failed_line(failed)
+        block = _story_block(story, titles)
+        if chunks[-1] and used + len(block) > budget:
+            if len(chunks) == MAX_DIGEST_MESSAGES:
+                break
+            chunks.append([])
+            used, budget = 0, CHUNK_CHARS
+        chunks[-1].append(block)
+        used += len(block) + 2
+        shown += 1
+    messages = [
+        ("" if index else top) + f"<blockquote expandable>{'\n\n'.join(blocks)}</blockquote>"
+        for index, blocks in enumerate(chunks)
+    ]
+    hidden = len(article.main) - shown
+    if hidden:
+        word = plural(hidden, "сюжет", "сюжета", "сюжетов")
+        messages[-1] += f"\n\n<i>Ещё {hidden} {word} из главного сюда не поместились.</i>"
+    messages[-1] += _failed_line(failed)
+    return messages
+
+
+def format_article_link(url: str, article: Article) -> str:
+    """Сообщение со ссылкой на статью: приходит вслед за сводкой, когда страница создана."""
+    more = len(article.extra)
+    extra = f" и ещё {more} {plural(more, 'сюжетом', 'сюжетами', 'сюжетами')}" if more else ""
+    link = f'<a href="{html.escape(url, quote=True)}">Эта же сводка статьёй</a>'
+    return f"📖 {link} — с картинками{extra}."
 
 
 async def _say(deps: Deps, user_id: int, text: str) -> None:
@@ -256,27 +298,63 @@ async def _telegraph_token(deps: Deps, *, renew: bool = False) -> str:
         return token
 
 
+async def _publish_once(deps: Deps, title: str, content: list[Node]) -> str:
+    assert deps.telegraph is not None
+    token = await _telegraph_token(deps)
+    try:
+        return await deps.telegraph.create_page(token, title=title, content=content)
+    except TelegraphError as exc:
+        if exc.code != "ACCESS_TOKEN_INVALID":
+            raise
+        # Учётную запись могли отозвать — заводим новую и пробуем ещё раз.
+        token = await _telegraph_token(deps, renew=True)
+        return await deps.telegraph.create_page(token, title=title, content=content)
+
+
 async def _publish(deps: Deps, title: str, content: list[Node]) -> str | None:
-    """Публикует статью и возвращает её адрес. None — Telegraph недоступен."""
+    """Публикует статью и возвращает её адрес. None — опубликовать не удалось.
+
+    Если сервис не ответил ни по одному адресу, попытка повторяется после паузы: сеть до
+    Telegraph часто просто нестабильна.
+    """
     if deps.telegraph is None:
         return None
-    try:
-        token = await _telegraph_token(deps)
+    problems: list[str] = []
+    for attempt in range(PUBLISH_ATTEMPTS):
         try:
-            return await deps.telegraph.create_page(token, title=title, content=content)
+            return await _publish_once(deps, title, content)
         except TelegraphError as exc:
-            if exc.code != "ACCESS_TOKEN_INVALID":
-                raise
-            # Учётную запись могли отозвать — заводим новую и пробуем ещё раз.
-            token = await _telegraph_token(deps, renew=True)
-            return await deps.telegraph.create_page(token, title=title, content=content)
-    except TelegraphError as exc:
-        log.warning(
-            "не удалось опубликовать статью в Telegraph: %s. Проверить адреса сервиса с этого "
-            "компьютера: python -m scripts.check_news --telegraph",
-            exc,
+            problems.append(str(exc))
+            if not exc.unreachable or attempt + 1 == PUBLISH_ATTEMPTS:
+                break
+            await asyncio.sleep(PUBLISH_PAUSES[min(attempt, len(PUBLISH_PAUSES) - 1)])
+    log.warning(
+        "не удалось опубликовать статью в Telegraph (попыток: %d): %s. Сводка отправлена в чат "
+        "без ссылки на статью. Проверить адреса сервиса с этого компьютера: "
+        "python -m scripts.check_news --telegraph",
+        len(problems),
+        problems[-1],
+    )
+    return None
+
+
+async def _send_article(deps: Deps, user_id: int, title: str, article: Article) -> None:
+    """Публикует статью и присылает ссылку на неё. Сводка к этому моменту уже в чате."""
+    try:
+        url = await _publish(deps, title, article.content)
+    except Exception:
+        # Работа идёт в фоне: необработанная ошибка здесь не должна пропасть молча.
+        log.exception("ошибка при публикации статьи со сводкой для пользователя %s", user_id)
+        return
+    if url is None:
+        return
+    with contextlib.suppress(TelegramAPIError):
+        await deps.bot.send_message(
+            user_id,
+            format_article_link(url, article),
+            # По ссылке на статью Telegram показывает кнопку «Быстрый просмотр».
+            link_preview_options=LinkPreviewOptions(is_disabled=False, url=url),
         )
-        return None
 
 
 async def _run(deps: Deps, user_id: int, source: Source, announce: bool) -> bool:
@@ -343,17 +421,11 @@ async def _run(deps: Deps, user_id: int, source: Source, announce: bool) -> bool
             intro=f"Каналы: {names}. {_posts_line(len(posts), len(digest.stories))}.",
             main_count=settings.news_main_stories,
         )
-        url = await _publish(deps, f"Новости {label} · {day}", article.content)
 
-    if url:
-        await deps.bot.send_message(
-            user_id,
-            format_message(label, counts, article, url, failed),
-            # По ссылке на статью Telegram показывает кнопку «Быстрый просмотр».
-            link_preview_options=LinkPreviewOptions(is_disabled=False, url=url),
-        )
-    else:
-        await send_html(deps.bot, user_id, format_fallback(label, counts, article, titles, failed))
+    for text in format_digest(label, counts, article, titles, failed):
+        await send_html(deps.bot, user_id, text)
+    # Статья — дополнение к сводке: публикуется в фоне, чтобы человек не ждал Telegraph.
+    deps.spawn(_send_article(deps, user_id, f"Новости {label} · {day}", article))
 
     async with deps.db.session() as session:
         user = await session.get(User, user_id)

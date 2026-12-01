@@ -49,6 +49,26 @@ async def drain(deps: Deps) -> None:
         await asyncio.gather(*list(deps.tasks))
 
 
+async def make_digest(deps: Deps) -> bool:
+    """Готовит сводку по запросу и дожидается фоновой публикации статьи."""
+    sent = await runner.run_digest(deps, USER_ID, "request")
+    await drain(deps)
+    return sent
+
+
+def digest_text(telegram: FakeTelegram) -> str:
+    """Последняя сводка в чате: все её сообщения подряд, без ссылки на статью."""
+    texts = [call.text for call in telegram.of("SendMessage")]
+    start = max(index for index, text in enumerate(texts) if text.startswith("📰 <b>Новости"))
+    return "\n".join(text for text in texts[start:] if not text.startswith("📖"))
+
+
+@pytest.fixture(autouse=True)
+def no_publish_pauses(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Повторные попытки публикации статьи в тестах идут без пауз."""
+    monkeypatch.setattr(runner, "PUBLISH_PAUSES", (0.0, 0.0))
+
+
 async def subscribe(deps: Deps, site: FakeChannels, *channels: tuple[str, str]) -> None:
     """Заводит каналы на подставном сайте и добавляет их пользователю."""
     async with deps.db.session() as session:
@@ -499,12 +519,23 @@ async def test_digest_by_request_becomes_an_article(
     assert telegraph.images() == [f"{CDN}/perm.jpg"]
     assert telegraph.tags() == ["p", "h3", "h4", "figure", "p", "h4", "p"]
 
-    # Сообщение: заголовки и ссылка, по которой Telegram откроет статью у себя.
-    message = telegram.of("SendMessage")[-1]
+    # Сводка в чате читается без статьи: заголовки на виду, пересказы со ссылками на исходные
+    # посты — в раскрывающемся блоке.
+    message, link = telegram.of("SendMessage")[-2:]
     assert message.text.startswith("📰 <b>Новости за сутки</b>\n2 канала · 4 поста → 2 сюжета")
     assert "• Подлодка «Пермь» в составе флота\n• Отключения света в Киеве" in message.text
-    assert '<a href="https://telegra.ph/Novosti-11-28-1">Читать статью</a>' in message.text
-    preview = message.link_preview_options
+    assert (
+        "<blockquote expandable><b>Подлодка «Пермь» в составе флота</b>\nФлот принял подлодку. "
+        '<i><a href="https://t.me/ru2ch/102">Ньюсач/Двач</a>, '
+        '<a href="https://t.me/toporlive/101">Топор Live</a></i>\n\n'
+        "<b>Отключения света в Киеве</b>"
+    ) in message.text
+    assert message.text.endswith("</blockquote>") and "Розыгрыш" not in message.text
+    # Следом — ссылка на статью с картинками, по которой Telegram откроет её у себя.
+    assert link.text == (
+        '📖 <a href="https://telegra.ph/Novosti-11-28-1">Эта же сводка статьёй</a> — с картинками.'
+    )
+    preview = link.link_preview_options
     assert preview.is_disabled is False and preview.url == "https://telegra.ph/Novosti-11-28-1"
 
     (logged,) = await digest_logs(deps)
@@ -524,13 +555,13 @@ async def test_next_digest_covers_only_what_is_new(
 ) -> None:  # fmt: skip
     await subscribe(deps, site, ("ru2ch", "Ньюсач/Двач"))
     site.add_post("ru2ch", "Утренняя новость", minutes_ago=120)
-    assert await runner.run_digest(deps, USER_ID, "request") is True
+    assert await make_digest(deps) is True
     first_at = (await stored_user(deps)).news_last_at
     assert first_at is not None
 
     # Новых постов нет: модель не вызывается, сводка не тратится и отсчёт не сдвигается.
     telegram.clear()
-    assert await runner.run_digest(deps, USER_ID, "request") is False
+    assert await make_digest(deps) is False
     assert "Новых постов в твоих каналах с " in telegram.last_text
     assert len(digest_llm.requests) == 1 and len(await digest_logs(deps)) == 1
     assert (await stored_user(deps)).news_last_at == first_at
@@ -539,7 +570,7 @@ async def test_next_digest_covers_only_what_is_new(
     # он не теряется, потому что отсчёт идёт по номеру поста, а не только по времени.
     site.add_post("ru2ch", "Опоздавшая новость", minutes_ago=1)
     site.add_post("ru2ch", "Свежая новость", minutes_ago=0)
-    assert await runner.run_digest(deps, USER_ID, "request") is True
+    assert await make_digest(deps) is True
     assert digest_llm.posts() == [
         "(Ньюсач/Двач) ⚡️Опоздавшая новость Подписаться",
         "(Ньюсач/Двач) ⚡️Свежая новость Подписаться",
@@ -547,7 +578,7 @@ async def test_next_digest_covers_only_what_is_new(
     async with deps.db.session() as session:
         assert (await news.list_channels(session, USER_ID))[0].last_post == 103
     local = first_at.astimezone(now_for(user).tzinfo)
-    assert telegram.last_text.startswith(f"📰 <b>Новости с {local:%H:%M}</b>")
+    assert digest_text(telegram).startswith(f"📰 <b>Новости с {local:%H:%M}</b>")
     assert telegraph.pages[-1]["title"].startswith(f"Новости с {local:%H:%M} · ")
 
 
@@ -562,9 +593,9 @@ async def test_period_is_never_longer_than_a_day(
         assert stored is not None
         stored.news_last_at = utcnow() - dt.timedelta(days=3)  # прошлая сводка была давно
         await session.commit()
-    assert await runner.run_digest(deps, USER_ID, "request") is True
+    assert await make_digest(deps) is True
     assert digest_llm.posts() == ["(Ньюсач/Двач) ⚡️Вчерашняя Подписаться"]
-    assert "Новости за сутки" in telegram.last_text
+    assert "Новости за сутки" in digest_text(telegram)
 
 
 async def test_request_limit_and_missing_channels(
@@ -574,13 +605,13 @@ async def test_request_limit_and_missing_channels(
     llm.call(("make_news_digest", {})).say("Сначала выбери каналы.")
     await tg.text("какие новости?")
     assert "каналы для новостей не выбраны" in llm.tool_results()[-1]["error"]
-    assert await runner.run_digest(deps, USER_ID, "request") is False
+    assert await make_digest(deps) is False
     assert "Каналы для новостей пока не выбраны" in telegram.last_text
 
     await subscribe(deps, site, ("ru2ch", "Ньюсач/Двач"))
     for number in range(3):
         site.add_post("ru2ch", f"Новость {number}", minutes_ago=0)
-        assert await runner.run_digest(deps, USER_ID, "request") is True
+        assert await make_digest(deps) is True
     site.add_post("ru2ch", "Четвёртая", minutes_ago=0)
 
     llm.call(("make_news_digest", {})).say("На сегодня сводки закончились.")
@@ -608,24 +639,61 @@ async def test_digest_button_and_parallel_requests(
     assert len(digest_llm.requests) == 1 and deps.news_running == set()
     texts = [c.text for c in telegram.of("SendMessage")]
     assert sum("Сводка уже готовится" in t for t in texts) == 1
-    assert sum("Читать статью" in t for t in texts) == 1
+    assert sum(t.startswith("📰 <b>Новости") for t in texts) == 1
+    assert sum("Эта же сводка статьёй" in t for t in texts) == 1
     # По кнопке бот сразу говорит, что взялся: сводка готовится около минуты.
     started = [t for t in texts if t == runner.STARTED]
     assert len(started) == 1 and texts.index(runner.STARTED) < len(texts) - 1
 
 
-async def test_article_falls_back_to_messages_when_telegraph_is_down(
-    deps: Deps, telegram: FakeTelegram, site: FakeChannels, telegraph: FakeTelegraph, user: User
-) -> None:
+async def test_digest_does_not_depend_on_the_article(
+    deps: Deps, telegram: FakeTelegram, site: FakeChannels, telegraph: FakeTelegraph, user: User,
+    caplog: pytest.LogCaptureFixture,
+) -> None:  # fmt: skip
     await subscribe(deps, site, ("ru2ch", "Ньюсач/Двач"))
     site.add_post("ru2ch", "Цены <выросли> на 5%")
     telegraph.fail_with = "FLOOD_WAIT_300"
-    assert await runner.run_digest(deps, USER_ID, "request") is True
+    assert await make_digest(deps) is True
+    # Сводка пришла целиком и без оговорок: статья — дополнение, а не условие.
     text = telegram.last_text
+    assert text.startswith("📰 <b>Новости за сутки</b>")
     assert "<b>⚡️Цены &lt;выросли&gt; на 5% Подписаться</b>" in text
     assert '<a href="https://t.me/ru2ch/101">Ньюсач/Двач</a>' in text
-    assert "Страницу со статьёй создать не удалось" in text
+    assert "создать не удалось" not in text
+    assert not any(call.text.startswith("📖") for call in telegram.of("SendMessage"))
     assert len(await digest_logs(deps)) == 1  # модель отработала — сводка учтена
+    # Отказ сервиса повтором не лечится: попытка одна, причина — в журнале.
+    assert [method for method, _ in telegraph.requests].count("createPage") == 1
+    assert "FLOOD_WAIT_300" in caplog.text and "без ссылки на статью" in caplog.text
+
+
+async def test_long_digest_is_split_into_folded_messages(
+    deps: Deps, telegram: FakeTelegram, site: FakeChannels, digest_llm: FakeDigestLLM, user: User
+) -> None:
+    await subscribe(deps, site, ("ru2ch", "Ньюсач/Двач"))
+    for number in range(30):
+        site.add_post("ru2ch", f"Новость {number}", minutes_ago=30 - number)
+    digest_llm.reply = json.dumps(
+        {
+            "stories": [
+                {"title": f"Сюжет {n}", "summary": "Подробности. " * 50, "section": "Мир",
+                 "posts": [n + 1]}
+                for n in range(30)
+            ]
+        },
+        ensure_ascii=False,
+    )  # fmt: skip
+    telegram.clear()
+    assert await make_digest(deps) is True
+    texts = [c.text for c in telegram.of("SendMessage") if not c.text.startswith("📖")]
+    # Не больше четырёх сообщений, каждое в пределах Telegram и свёрнуто раскрывающимся блоком.
+    assert len(texts) == runner.MAX_DIGEST_MESSAGES
+    assert all(len(text) < 4096 and "<blockquote expandable>" in text for text in texts)
+    assert texts[0].startswith("📰 <b>Новости") and texts[1].startswith("<blockquote expandable>")
+    # Что не поместилось из главного, названо числом; остальное — в статье.
+    shown = sum(text.count("<b>Сюжет ") for text in texts)
+    assert f"Ещё {25 - shown} " in texts[-1] and 0 < shown < 25
+    assert "с картинками и ещё 5 сюжетами" in telegram.last_text
 
 
 async def test_mirror_is_used_when_the_main_address_is_blocked(
@@ -635,23 +703,43 @@ async def test_mirror_is_used_when_the_main_address_is_blocked(
     await subscribe(deps, site, ("ru2ch", "Ньюсач/Двач"))
     site.add_post("ru2ch", "Новость")
     telegraph.unreachable = {"api.telegra.ph"}  # так бывает у провайдеров, закрывших сайт
-    assert await runner.run_digest(deps, USER_ID, "request") is True
+    assert await make_digest(deps) is True
     # Статья опубликована через зеркало, и ссылка ведёт на его домен.
-    assert '<a href="https://graph.org/Novosti-11-28-1">Читать статью</a>' in telegram.last_text
+    assert (
+        '<a href="https://graph.org/Novosti-11-28-1">Эта же сводка статьёй</a>'
+        in telegram.last_text
+    )
     assert telegraph.hosts == ["api.telegra.ph", "api.graph.org", "api.graph.org"]
 
     # Дальше бот сразу идёт на зеркало и не ждёт основной адрес.
     telegraph.hosts.clear()
     site.add_post("ru2ch", "Ещё новость", minutes_ago=0)
-    assert await runner.run_digest(deps, USER_ID, "request") is True
+    assert await make_digest(deps) is True
     assert telegraph.hosts == ["api.graph.org"]
 
-    # Закрыты оба адреса: главное приходит сообщениями, а в журнале видно, что не ответило.
+    # Закрыты оба адреса: сводка всё равно в чате, просто без ссылки на статью. Публикация
+    # пробуется трижды по обоим адресам, а в журнале видно, что не ответило.
     telegraph.unreachable = {"api.telegra.ph", "api.graph.org"}
+    telegraph.hosts.clear()
     site.add_post("ru2ch", "Третья новость", minutes_ago=0)
-    assert await runner.run_digest(deps, USER_ID, "request") is True
-    assert "Страницу со статьёй создать не удалось" in telegram.last_text
+    assert await make_digest(deps) is True
+    assert telegram.last_text.startswith("📰 <b>Новости") and "Третья новость" in telegram.last_text
+    assert telegraph.hosts == ["api.graph.org", "api.telegra.ph"] * 3
     assert "api.graph.org: ConnectTimeout; api.telegra.ph: ConnectTimeout" in caplog.text
+
+
+async def test_article_is_published_when_the_network_recovers(
+    deps: Deps, telegram: FakeTelegram, site: FakeChannels, telegraph: FakeTelegraph, user: User
+) -> None:
+    await subscribe(deps, site, ("ru2ch", "Ньюсач/Двач"))
+    site.add_post("ru2ch", "Новость")
+    # Сеть до Telegraph молчит на первой попытке — по обоим адресам — и отвечает на второй.
+    telegraph.silent_requests = 2
+    assert await make_digest(deps) is True
+    assert "Эта же сводка статьёй" in telegram.last_text and len(telegraph.pages) == 1
+    # Сводка пришла раньше ссылки и её не ждала.
+    texts = telegram.texts
+    assert texts.index(digest_text(telegram)) < texts.index(telegram.last_text)
 
 
 async def test_provider_stub_page_counts_as_unreachable(
@@ -683,7 +771,7 @@ async def test_telegraph_account_is_created_once_and_kept_encrypted(
     await subscribe(deps, site, ("ru2ch", "Ньюсач/Двач"))
     for number in range(2):
         site.add_post("ru2ch", f"Новость {number}", minutes_ago=0)
-        assert await runner.run_digest(deps, USER_ID, "request") is True
+        assert await make_digest(deps) is True
     assert telegraph.tokens == ["telegraph-token-1"] and len(telegraph.pages) == 2
     async with deps.db.session() as session:
         stored = await session.get(AppState, news.TELEGRAPH_TOKEN_KEY)
@@ -692,7 +780,7 @@ async def test_telegraph_account_is_created_once_and_kept_encrypted(
     # Учётную запись отозвали — бот заводит новую и публикует статью с ней.
     telegraph.tokens.clear()
     site.add_post("ru2ch", "Ещё новость", minutes_ago=0)
-    assert await runner.run_digest(deps, USER_ID, "request") is True
+    assert await make_digest(deps) is True
     assert telegraph.pages[-1]["access_token"] == "telegraph-token-1" and len(telegraph.pages) == 3
     assert [m for m, _ in telegraph.requests].count("createAccount") == 2
 
@@ -708,7 +796,7 @@ async def test_paid_digest_is_counted_even_if_the_message_does_not_arrive(
         raise TelegramForbiddenError(SendMessage(chat_id=USER_ID, text="x"), "bot was blocked")
 
     monkeypatch.setattr(deps.bot, "send_message", blocked)
-    assert await runner.run_digest(deps, USER_ID, "request") is False
+    assert await make_digest(deps) is False
     assert [log.source for log in await digest_logs(deps)] == ["news"]
     # Посты остаются «новыми»: человек их не увидел.
     async with deps.db.session() as session:
@@ -722,14 +810,14 @@ async def test_unreadable_channel_does_not_stop_the_digest(
     await subscribe(deps, site, ("ru2ch", "Ньюсач/Двач"), ("gone_channel", "Закрывшийся"))
     site.add_post("ru2ch", "Новость")
     del site.channels["gone_channel"]  # канал стал закрытым или удалён
-    assert await runner.run_digest(deps, USER_ID, "request") is True
-    assert "1 канал · 1 пост → 1 сюжет" in telegram.last_text
-    assert "<i>Не удалось прочитать: Закрывшийся.</i>" in telegram.last_text
+    assert await make_digest(deps) is True
+    assert "1 канал · 1 пост → 1 сюжет" in digest_text(telegram)
+    assert digest_text(telegram).endswith("<i>Не удалось прочитать: Закрывшийся.</i>")
     assert "Каналы: Ньюсач/Двач." in telegraph.text()
 
     site.fail_with = 503
     site.add_post("ru2ch", "Ещё", minutes_ago=0)
-    assert await runner.run_digest(deps, USER_ID, "request") is False
+    assert await make_digest(deps) is False
     assert "ни один из каналов сейчас не читается" in telegram.last_text
     assert len(digest_llm.requests) == 1
 
@@ -741,12 +829,12 @@ async def test_failed_digest_is_explained_and_costs_nothing(
     await subscribe(deps, site, ("ru2ch", "Ньюсач/Двач"))
     site.add_post("ru2ch", "Новость")
     digest_llm.error = openai.APIConnectionError(request=httpx.Request("POST", "https://llm.test"))
-    assert await runner.run_digest(deps, USER_ID, "request") is False
+    assert await make_digest(deps) is False
     assert "Не получилось собрать сводку: Модель сейчас недоступна" in telegram.last_text
 
     digest_llm.error = None
     digest_llm.reply = "извините, не могу"
-    assert await runner.run_digest(deps, USER_ID, "request") is False
+    assert await make_digest(deps) is False
     assert "в непонятном виде" in telegram.last_text
     # Неудачи не расходуют суточный предел и не сдвигают начало следующей сводки.
     assert await digest_logs(deps) == [] and telegraph.pages == []
@@ -779,7 +867,7 @@ async def test_daily_digest_on_schedule(
     telegram.clear()
     assert await jobs.send_news_digests(deps) == 1
     await drain(deps)
-    assert "Читать статью" in telegram.last_text and len(digest_llm.requests) == 1
+    assert "Эта же сводка статьёй" in telegram.last_text and len(digest_llm.requests) == 1
     assert await jobs.send_news_digests(deps) == 0  # сегодня уже присылали
     # Сводка по расписанию суточный предел запросов не расходует.
     assert [log.source for log in await digest_logs(deps)] == ["news_auto"]
@@ -864,7 +952,7 @@ async def test_news_can_be_switched_off_by_the_owner(
     ] * 2
     await tg.text("/news")
     assert telegram.last_text == runner.NEWS_OFF
-    assert await runner.run_digest(deps, USER_ID, "request") is False
+    assert await make_digest(deps) is False
     assert await jobs.send_news_digests(deps) == 0 and digest_llm.requests == []
 
 
@@ -873,6 +961,6 @@ async def test_costs_show_news_separately(
 ) -> None:
     await subscribe(deps, site, ("ru2ch", "Ньюсач/Двач"))
     site.add_post("ru2ch", "Новость")
-    assert await runner.run_digest(deps, USER_ID, "request") is True
+    assert await make_digest(deps) is True
     await tg.text("/costs", user_id=ADMIN_ID)
     assert "поиск в интернете 0 на 0.00 ₽, сводки новостей 1 на 0.57 ₽" in telegram.last_text

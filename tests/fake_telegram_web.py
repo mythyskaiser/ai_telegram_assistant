@@ -190,6 +190,8 @@ class FakeTelegraph:
         self.unreachable: set[str] = set()
         # Адреса, вместо которых провайдер отдаёт свою страницу-заглушку.
         self.stubbed: set[str] = set()
+        # Сколько ближайших запросов останутся без ответа, по какому адресу бы они ни пришли.
+        self.silent_requests = 0
 
     def content(self, index: int = -1) -> list[object]:
         """Содержимое опубликованной страницы в разобранном виде."""
@@ -238,6 +240,9 @@ class FakeTelegraph:
     def handle(self, request: httpx.Request) -> httpx.Response:
         host = request.url.host
         self.hosts.append(host)
+        if self.silent_requests:
+            self.silent_requests -= 1
+            raise httpx.ConnectTimeout("сеть не отвечает", request=request)
         if host in self.unreachable:
             raise httpx.ConnectTimeout("адрес закрыт провайдером", request=request)
         if host in self.stubbed:
