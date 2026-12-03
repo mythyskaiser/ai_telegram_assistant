@@ -836,6 +836,12 @@ async def test_failed_digest_is_explained_and_costs_nothing(
     digest_llm.reply = "извините, не могу"
     assert await make_digest(deps) is False
     assert "в непонятном виде" in telegram.last_text
+
+    # Модель не стала читать посты из-за своего фильтра содержания: человек видит причину.
+    digest_llm.reply, digest_llm.refuses = None, True
+    assert await make_digest(deps) is False
+    assert "Не получилось собрать сводку: Модель отказалась читать эти посты" in telegram.last_text
+    assert "фильтр содержания" in telegram.last_text
     # Неудачи не расходуют суточный предел и не сдвигают начало следующей сводки.
     assert await digest_logs(deps) == [] and telegraph.pages == []
     assert (await stored_user(deps)).news_last_at is None

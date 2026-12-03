@@ -36,7 +36,7 @@ from app.llm.tools.registry import (
     ToolLimits,
     ToolRegistry,
 )
-from app.llm.usage import Step, ToolTrace, read_usage, readable_json, shorten
+from app.llm.usage import Step, ToolTrace, read_usage, readable_json, refused, shorten
 from app.services import (
     booking,
     contacts,
@@ -60,6 +60,10 @@ log = logging.getLogger(__name__)
 PLACES_TOOLS = frozenset({"find_places"})
 
 EMPTY_REPLY = "Не получилось сформулировать ответ. Попробуй переформулировать запрос."
+REFUSED_REPLY = (
+    "Модель отказалась отвечать: сработал её фильтр содержания. Попробуй спросить иначе. "
+    "Если так теперь заканчивается любой вопрос, начни разговор заново командой /reset."
+)
 LLM_ATTEMPTS = 2
 
 
@@ -309,6 +313,20 @@ class Agent:
             )
             steps.append(step)
             calls = [c for c in (message.tool_calls or []) if getattr(c, "function", None)]
+            if not calls and step.refused:
+                if self._strong_model and model != self._strong_model:
+                    # Фильтр у каждой модели свой: тот же шаг заново решает старшая,
+                    # и до конца хода отвечает уже она.
+                    step.handed_over = routing.REFUSED
+                    model = self._strong_model
+                    continue
+                log.warning(
+                    "пользователь %s: модель %s отказалась отвечать (фильтр содержания)",
+                    user.id, model,
+                )  # fmt: skip
+                answer = REFUSED_REPLY
+                answered = True
+                break
             if not calls:
                 answer = message.content
                 answered = True
@@ -566,6 +584,7 @@ class Agent:
                 tools_offered=len(tools),
                 model=model,
                 repeated=repeated,
+                refused=refused(response),
             )
             return response.choices[0].message, step
         raise LLMError("LLM не ответила вовремя.")  # недостижимо, нужно для проверки типов

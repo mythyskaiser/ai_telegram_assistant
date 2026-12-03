@@ -15,6 +15,22 @@ from typing import Any
 
 # Сколько знаков аргументов и результата инструмента хранится в следе шага.
 TRACE_TEXT_LIMIT = 300
+# Так модель завершает ответ, когда сработал её фильтр содержания: текста при этом обычно нет.
+# «blacklist» — название того же отказа у GigaChat.
+FILTER_REASONS = frozenset({"content_filter", "blacklist"})
+
+
+def refused(response: Any) -> bool:
+    """Модель отказалась отвечать из-за фильтра содержания и не написала ни слова."""
+    choices = getattr(response, "choices", None)
+    if not choices:
+        return False
+    message = getattr(choices[0], "message", None)
+    if getattr(choices[0], "finish_reason", None) not in FILTER_REASONS:
+        return False
+    return not (getattr(message, "content", None) or "").strip() and not getattr(
+        message, "tool_calls", None
+    )
 
 
 @dataclass(frozen=True)
@@ -88,6 +104,8 @@ class Step:
     handed_over: str | None = None
     # Ответ пользователю модель написала сразу, вместе с действием: второго обращения не было.
     answered_with_action: bool = False
+    # Модель не ответила: сработал её фильтр содержания.
+    refused: bool = False
 
 
 def total_cost(steps: list[Step]) -> float | None:

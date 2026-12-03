@@ -265,6 +265,7 @@ class UpdateFactory:
 
 
 HANG = object()
+REFUSE = object()
 
 
 class FakeLLM:
@@ -295,6 +296,11 @@ class FakeLLM:
         self.script.append(HANG)
         return self
 
+    def refuse(self) -> FakeLLM:
+        """Модель отказалась отвечать: сработал её фильтр содержания, текста нет."""
+        self.script.append(REFUSE)
+        return self
+
     async def _create(self, **kwargs: Any) -> Any:
         self.requests.append(copy.deepcopy(kwargs))
         assert self.script, "сценарий LLM исчерпан: модель вызвали больше раз, чем ожидалось"
@@ -303,6 +309,10 @@ class FakeLLM:
             raise step
         if step is HANG:
             await asyncio.sleep(3600)
+        if step is REFUSE:
+            message = SimpleNamespace(content="", tool_calls=None)
+            choice = SimpleNamespace(message=message, finish_reason="content_filter")
+            return SimpleNamespace(choices=[choice], usage=self.usage)
         if isinstance(step, list):
             tool_calls = [
                 SimpleNamespace(
@@ -406,6 +416,8 @@ class FakeDigestLLM:
         self.reply: str | None = None
         self.cost: float | None = 0.57
         self.error: Exception | None = None
+        # Модель отказалась читать посты: сработал её фильтр содержания.
+        self.refuses = False
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
 
     def posts(self, request_index: int = -1) -> list[str]:
@@ -417,6 +429,11 @@ class FakeDigestLLM:
         self.requests.append(copy.deepcopy(kwargs))
         if self.error is not None:
             raise self.error
+        if self.refuses:
+            choice = SimpleNamespace(
+                message=SimpleNamespace(content=""), finish_reason="content_filter"
+            )
+            return SimpleNamespace(choices=[choice], usage=SimpleNamespace(cost=0.0))
         content = self.reply
         if content is None:
             stories = [

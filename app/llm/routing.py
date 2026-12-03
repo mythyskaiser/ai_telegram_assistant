@@ -84,6 +84,10 @@ def action_areas(tools: Sequence[str]) -> set[str]:
     return {area_of(tool) for tool in tools if tool not in READ_TOOLS}
 
 
+# Основная модель не ответила из-за своего фильтра содержания: отвечает старшая.
+REFUSED = "основная модель отказалась отвечать: сработал её фильтр содержания"
+
+
 def why_strong(tools: Sequence[str], acted: Collection[str] = ()) -> str | None:
     """Причина передать шаг старшей модели; None — основная справится сама.
 

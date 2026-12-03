@@ -61,12 +61,16 @@ def format_trace(steps: Sequence[Step]) -> str:
         lines = [line]
         if step.repeated:
             lines.append("Ответа долго не было: запрос отправлен ещё раз, взят первый ответ.")
-        if step.handed_over:
+        if step.handed_over and step.proposed:
             # Основная модель предложила вызовы, но выполнять их бот не стал.
             lines.append(
                 f"Предложил: <code>{_esc(', '.join(step.proposed))}</code> — не выполнено. "
                 f"Решение передано старшей модели: {_esc(step.handed_over)}."
             )
+        elif step.handed_over:
+            lines.append(f"Решение передано старшей модели: {_esc(step.handed_over)}.")
+        elif step.refused:
+            lines.append("Модель отказалась отвечать: сработал её фильтр содержания.")
         elif step.calls:
             lines.append(f"Выбрал из {step.tools_offered} инструментов:")
             for call in step.calls:

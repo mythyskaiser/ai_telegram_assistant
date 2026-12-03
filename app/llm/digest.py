@@ -21,13 +21,20 @@ from openai import AsyncOpenAI
 from app.channels import Post
 from app.errors import LLMError
 from app.llm.tier import ServiceTier
+from app.llm.usage import refused
 
 log = logging.getLogger(__name__)
 
-# Сколько знаков одного поста уходит в модель: суть новости всегда в начале.
 # Сбой связи или провайдера не должен стоить человеку всей сводки: запрос повторяется.
 ATTEMPTS = 2
 RETRY_PAUSE = 2.0
+# Что видит человек, когда модель не стала читать посты из-за своего фильтра содержания.
+REFUSED = (
+    "Модель отказалась читать эти посты: сработал её фильтр содержания — так бывает с новостями "
+    "о политике и происшествиях. Исправить это может владелец бота: выбрать для сводки другую "
+    "модель."
+)
+# Сколько знаков одного поста уходит в модель: суть новости всегда в начале.
 POST_CHARS = 700
 MAX_TITLE = 140
 MAX_SUMMARY = 700
@@ -178,6 +185,14 @@ class DigestBuilder:
                     ) from exc
                 await asyncio.sleep(RETRY_PAUSE)
         assert response is not None
+        if refused(response):
+            # Модель не стала читать посты: чаще всего это новости о политике и происшествиях.
+            log.warning(
+                "сводка новостей: модель %s отказалась обрабатывать посты (фильтр содержания) — "
+                "выбери для сводки другую модель в NEWS_MODEL",
+                self._model,
+            )
+            raise LLMError(REFUSED)
         if not response.choices or not response.choices[0].message.content:
             raise LLMError("Модель вернула пустую сводку.")
         stories = parse_stories(response.choices[0].message.content, posts, self._max_stories)

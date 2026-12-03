@@ -20,11 +20,12 @@ from app.deps import Deps
 from app.errors import LLMError
 from app.files import Attachment
 from app.llm import routing
+from app.llm.agent import REFUSED_REPLY
 from app.llm.digest import DigestBuilder
 from app.llm.tier import ServiceTier
 from app.llm.tools import registry
 from app.llm.tools.registry import FINISHED, REPLY
-from app.llm.usage import Step, ToolTrace, Usage
+from app.llm.usage import Step, ToolTrace, Usage, refused
 from app.services import lists, notes
 from app.services.users import now_for
 from tests.conftest import USER_ID, FakeDigestLLM, FakeLLM, FakeTelegram, UpdateFactory
@@ -112,6 +113,42 @@ async def test_simple_request_stays_on_the_main_model(
     assert reply.text == "Добавил молоко." and models(llm) == [MAIN, MAIN]
     assert [step.model for step in reply.steps] == [MAIN, MAIN]
     assert all(step.handed_over is None for step in reply.steps)
+
+
+async def test_filter_refusal_is_answered_by_the_strong_model(
+    deps: Deps, user: User, llm: FakeLLM, strong: None
+) -> None:
+    # У основной модели сработал фильтр содержания: тот же вопрос получает старшая.
+    llm.refuse().say("Вот что известно.")
+    reply = await ask(deps, user, "что там с выборами?")
+    assert reply.text == "Вот что известно." and models(llm) == [MAIN, STRONG]
+    first, second = reply.steps
+    assert first.refused and first.handed_over == routing.REFUSED and first.proposed == []
+    assert not second.refused and second.handed_over is None
+    assert llm.said(0) == llm.said(1)
+    assert "отказалась отвечать: сработал её фильтр" in format_trace(reply.steps)
+
+    # Отказала и старшая — человек узнаёт причину, а бот не ходит по кругу.
+    llm.refuse().refuse()
+    reply = await ask(deps, user, "а подробнее?")
+    assert reply.text == REFUSED_REPLY and models(llm)[2:] == [MAIN, STRONG]
+    assert [step.handed_over for step in reply.steps] == [routing.REFUSED, None]
+
+
+async def test_filter_refusal_is_explained_when_there_is_one_model(
+    deps: Deps, user: User, llm: FakeLLM
+) -> None:
+    llm.refuse()
+    reply = await ask(deps, user, "что там с выборами?")
+    assert reply.text == REFUSED_REPLY and "/reset" in reply.text and len(llm.requests) == 1
+    assert reply.steps[0].refused and reply.steps[0].handed_over is None
+    assert "Модель отказалась отвечать: сработал её фильтр содержания." in format_trace(reply.steps)
+    # Фильтр, который не помешал модели ответить, отказом не считается.
+    message = SimpleNamespace(content="Коротко: пока ничего.", tool_calls=None)
+    cut = SimpleNamespace(
+        choices=[SimpleNamespace(message=message, finish_reason="content_filter")], usage=None
+    )
+    assert not refused(cut)
 
 
 async def test_careful_action_is_decided_by_the_strong_model(
