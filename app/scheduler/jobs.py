@@ -48,6 +48,7 @@ from app.services import (
     history,
     lists,
     nagging,
+    places,
     reminders,
     rules,
     waiting,
@@ -743,6 +744,7 @@ async def cleanup(deps: Deps) -> None:
         await reminders.purge_old(session, now - dt.timedelta(days=14))
         await lists.purge_old_done(session, now - dt.timedelta(days=30))
         await actions.purge_old(session)
+        await places.purge_old(session, now - places.CARD_TTL)
         await web.purge_old_log(session, now - dt.timedelta(days=90))
         keep_from = now - dt.timedelta(days=90)
         await activity.purge_old(session, keep_from.date(), keep_from)

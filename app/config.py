@@ -78,6 +78,14 @@ class Settings(BaseSettings):
     # telegra.ph, ни его зеркало graph.org. Пусто — без прокси.
     telegraph_proxy: str = ""
 
+    # --- Поиск мест через 2ГИС (Places API). Без ключа вопросы о местах идут в поиск в сети. ---
+    # Демо-ключ бесплатный: 30 дней и 1 000 запросов; выдаётся в кабинете
+    # https://platform.2gis.ru. Дальше — подписка от 6 700 ₽ в месяц.
+    dgis_api_key: SecretStr = SecretStr("")
+    dgis_api_url: str = "https://catalog.api.2gis.com"
+    # Сколько поисков мест доступно одному пользователю в сутки: бережёт лимит ключа.
+    places_daily_limit: int = 30
+
     # --- Запись в салоны через YCLIENTS. Без ключа партнёра функция не работает. ---
     # Ключ партнёра выдаётся бесплатно после регистрации разработчика в маркетплейсе
     # интеграций YCLIENTS: https://yclients.ru/appstore/developers → «Настройки аккаунта».

@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from tests.fake_dgis import HOST as DGIS_HOST
+from tests.fake_dgis import FakeDgis
 from tests.fake_google import FakeGoogle
 from tests.fake_telegram_web import FakeChannels, FakeTelegraph
 from tests.fake_yclients import HOST as YCLIENTS_HOST
@@ -84,6 +86,7 @@ def fake_internet(
     channels: FakeChannels | None = None,
     telegraph: FakeTelegraph | None = None,
     yclients: FakeYclients | None = None,
+    dgis: FakeDgis | None = None,
 ) -> httpx.MockTransport:
     """Транспорт, который раздаёт запросы подставным Google, погоде, каналам и Telegraph."""
 
@@ -97,6 +100,8 @@ def fake_internet(
             return telegraph.handle(request)
         if host == YCLIENTS_HOST and yclients is not None:
             return yclients.handle(request)
+        if host == DGIS_HOST and dgis is not None:
+            return dgis.handle(request)
         return google._handle(request)
 
     return httpx.MockTransport(route)

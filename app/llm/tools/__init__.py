@@ -27,6 +27,7 @@ from . import (  # noqa: F401  isort: skip
     settings,
     menu,
     web,
+    places,
     news,
     waiting,
     leisure,

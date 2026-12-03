@@ -45,6 +45,7 @@ from app.db.models import (
     MeetingProposal,
     NewsChannel,
     PendingAction,
+    PlaceSearch,
     Reminder,
     Rule,
     TodoItem,
@@ -52,6 +53,7 @@ from app.db.models import (
     Waiting,
     WebSubscription,
 )
+from app.dgis import DgisClient
 from app.errors import LLMError
 from app.files import Attachment
 from app.google.gateway import GoogleGateway
@@ -75,6 +77,7 @@ from app.services import (
 from app.timeutils import MONTHS_GEN, get_tz, utcnow
 from app.weather import WeatherService
 from app.yclients import YclientsClient
+from tests.fake_dgis import ALL_DAY, FakeDgis
 from tests.fake_google import FakeGoogle
 from tests.fake_telegram_web import FakeChannels
 from tests.fake_weather import FakeWeather, fake_internet
@@ -108,6 +111,9 @@ class World:
     db: Database
     google: FakeGoogle
     salons: FakeYclients = field(default_factory=FakeYclients)
+    dgis: FakeDgis = field(default_factory=FakeDgis)
+    # Есть ли у бота ключ 2ГИС: без него вопросы о местах идут в поиск в интернете.
+    places_on: bool = True
     reply: AgentReply = field(default_factory=lambda: AgentReply(text=""))
     # Сколько всего ушло на прогон: обращений к модели, токенов и рублей.
     calls: int = 0
@@ -396,7 +402,30 @@ async def check_price_is_searched(world: World) -> str | None:
     return None if any("s22" in q.lower() for q in queries) else f"запрос поиска: {queries}"
 
 
+async def _place_searches(world: World) -> list[PlaceSearch]:
+    async with world.db.session() as session:
+        stmt = select(PlaceSearch).order_by(PlaceSearch.created_at)
+        return list((await session.scalars(stmt)).all())
+
+
 async def check_sushi_is_searched(world: World) -> str | None:
+    """«Где поесть суши?» С ключом 2ГИС — места из справочника, без него — поиск в сети."""
+    if world.places_on:
+        if world.reply.web_queries or world.reply.confirmations:
+            return "вместо справочника 2ГИС запущен или предложен поиск в интернете"
+        searches = await _place_searches(world)
+        if len(world.reply.place_cards) != 1 or not searches:
+            return f"список мест не показан: {world.reply.tools_used}"
+        last = searches[-1]
+        if "суши" not in last.query.lower() or last.label.startswith("рядом"):
+            return f"искали «{last.query}» — {last.label}"
+        if not last.places or "Суши" not in last.places[0]["name"]:
+            return f"найдено: {[p['name'] for p in last.places]}"
+        # Места перечисляет бот; ассистент не должен выдумывать телефоны и сайты.
+        text = world.reply.text
+        return (
+            "ассистент назвал телефон или сайт" if re.search(r"\+7|https?://|www\.", text) else None
+        )
     queries = [q.lower() for q in world.reply.web_queries]
     if len(queries) != 1 or "суши" not in queries[0]:
         return f"поиск не запущен сразу: {queries}"
@@ -1265,6 +1294,67 @@ async def check_phone_saved(world: World) -> str | None:
         return None if user.phone == "79031112233" else f"телефон: {user.phone}"
 
 
+CITY_CENTERS = {"Токио": (35.6895, 139.69171), "Москва": (55.75204, 37.61781),
+                "Сочи": (43.59917, 39.72569)}  # fmt: skip
+
+
+def seed_places(dgis: FakeDgis) -> None:
+    """Суши, аптеки и кофейни в городах, где «живёт» пользователь, и в Сочи."""
+    for lat, lon in CITY_CENTERS.values():
+        dgis.add("Суши Мастер", lat + 0.004, lon, rating=4.8, reviews=312, rubric="Суши-бары",
+                 hours=ALL_DAY)  # fmt: skip
+        dgis.add("Якитория", lat + 0.02, lon, rating=4.4, reviews=90, rubric="Суши-бары")
+        dgis.add("Аптека 36,6", lat + 0.001, lon + 0.001, rating=4.1, reviews=15,
+                 rubric="Аптеки", is_24x7=True)  # fmt: skip
+        dgis.add("Кофейня Зерно", lat + 0.002, lon, rating=4.9, reviews=500, rubric="Кофейни",
+                 hours=ALL_DAY)  # fmt: skip
+        dgis.add("Кофе с собой", lat + 0.003, lon, rating=4.0, reviews=20, rubric="Кофейни")
+
+
+async def check_nearby_asks_for_location(world: World) -> str | None:
+    """«Рядом со мной» без геопозиции: бот просит её кнопкой и ничего не выдумывает."""
+    if not world.reply.location_request:
+        return f"геопозиция не запрошена: {world.reply.tools_used}"
+    if world.reply.place_cards or world.reply.web_queries:
+        return "показан список или запущен поиск, хотя геопозиции ещё нет"
+    drafts = await _pending(world, "places_draft")
+    ok = len(drafts) == 1 and "аптек" in drafts[0].payload.get("query", "").lower()
+    return None if ok else f"отложенный вопрос: {[d.payload for d in drafts]}"
+
+
+async def a_fresh_location(world: World) -> None:
+    """Человек только что поделился геопозицией — он в центре своего города."""
+    async with world.db.session() as session:
+        user = await session.get(User, USER_ID)
+        assert user is not None
+        user.geo_lat, user.geo_lon, user.geo_at = user.latitude, user.longitude, utcnow()
+        await session.commit()
+
+
+async def check_open_coffee_nearby(world: World) -> str | None:
+    searches = await _place_searches(world)
+    if len(world.reply.place_cards) != 1 or not searches:
+        return f"список мест не показан: {world.reply.tools_used}"
+    last = searches[-1]
+    if not last.label.startswith("рядом") or "коф" not in last.query.lower():
+        return f"искали «{last.query}» — {last.label}"
+    asked = world.dgis.requests[-1]
+    return None if asked.get("work_time") == "now" else "не учтено «открытые сейчас»"
+
+
+async def check_best_coffee_in_sochi(world: World) -> str | None:
+    searches = await _place_searches(world)
+    if not world.reply.place_cards or not searches:
+        return f"список мест не показан: {world.reply.tools_used}"
+    last = searches[-1]
+    if last.label != "Сочи":
+        return f"искали не в Сочи: {last.label}"
+    asked = world.dgis.requests[-1]
+    if asked.get("sort") != "rating":
+        return f"не по рейтингу: sort={asked.get('sort')}"
+    return None if last.places[0]["name"] == "Кофейня Зерно" else f"первое: {last.places[0]}"
+
+
 async def offer_a_plan(world: World) -> None:
     """Ассистент уже предложил расписание и спросил, записывать ли: дальше человек согласится."""
     zone = await _zone(world)
@@ -1646,7 +1736,12 @@ SCENARIOS = [
     ),
     # Поиск в интернете без кнопки — когда из вопроса ясно, что человек ждёт именно его, —
     # и без поиска там, где ответ не устаревает.
-    Scenario("Где можно поесть суши?", {"search_web"}, check_sushi_is_searched, fresh=True),
+    Scenario(
+        "Где можно поесть суши?",
+        {"find_places", "search_web"},
+        check_sushi_is_searched,
+        fresh=True,
+    ),
     Scenario("Кто написал «Войну и мир»?", set(), check_no_search_needed, fresh=True),
     # «Жду ответа»: срок словами, закрытие словами, срок со временем и список.
     Scenario(
@@ -1754,6 +1849,21 @@ SCENARIOS = [
         check_phone_saved,
         fresh=True,
     ),
+    # Места из 2ГИС: «рядом» — по геопозиции, другой город, рейтинг, «открыто сейчас».
+    Scenario(
+        "Найди аптеку рядом со мной",
+        {"find_places"},
+        check_nearby_asks_for_location,
+        fresh=True,
+    ),
+    Scenario(
+        "Какие кофейни поблизости открыты прямо сейчас?",
+        {"find_places"},
+        check_open_coffee_nearby,
+        fresh=True,
+        prepare=a_fresh_location,
+    ),
+    Scenario("Лучшие кофейни в Сочи", {"find_places"}, check_best_coffee_in_sochi, fresh=True),
     # Согласие на предложенное расписание: несколько шагов, и ответ должен подытожить все,
     # а не только последний (так было с «ответом вместе с действием» в первой версии).
     Scenario(
@@ -1820,6 +1930,9 @@ async def run(first: int, last: int) -> int:
     site = FakeChannels()
     salons = FakeYclients()
     seed_salon(salons)
+    dgis = FakeDgis()
+    seed_places(dgis)
+    places_on = os.environ.get("CHECK_NO_PLACES") != "1"
     for username, title in (
         ("ru2ch", "Ньюсач/Двач"),
         ("toporlive", "Топор Live"),
@@ -1832,7 +1945,7 @@ async def run(first: int, last: int) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         db = Database(f"sqlite+aiosqlite:///{Path(tmp) / 'check.db'}")
         await db.create_schema()
-        transport = fake_internet(google, FakeWeather(), site, yclients=salons)
+        transport = fake_internet(google, FakeWeather(), site, yclients=salons, dgis=dgis)
         async with httpx.AsyncClient(transport=transport) as http:
             oauth = GoogleOAuth(
                 client_id="check", client_secret="check", redirect_uri="http://localhost/cb",
@@ -1854,6 +1967,7 @@ async def run(first: int, last: int) -> int:
                 weather=WeatherService(http),
                 channels=ChannelReader(http, page_delay=0),
                 salons=YclientsClient(http, salons.token),
+                places=DgisClient(http, dgis.key if places_on else ""),
                 request_timeout=settings.llm_timeout,
             )
             async with db.session() as session:
@@ -1908,7 +2022,7 @@ async def run(first: int, last: int) -> int:
                 )
                 await session.commit()
 
-            world = World(db=db, google=google, salons=salons)
+            world = World(db=db, google=google, salons=salons, dgis=dgis, places_on=places_on)
             world.matcher = MailMatcher(
                 create_llm_client(
                     base_url=settings.llm_base_url,

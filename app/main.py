@@ -22,6 +22,7 @@ from app.channels import ChannelReader
 from app.config import Settings, get_settings
 from app.db.base import Database
 from app.deps import Deps
+from app.dgis import DgisClient
 from app.google.gateway import GoogleGateway
 from app.google.oauth import GoogleOAuth, TokenCipher
 from app.llm.agent import Agent, create_llm_client
@@ -56,6 +57,7 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
     google = GoogleGateway(oauth, http)
     weather = WeatherService(http)
     channels = ChannelReader(http) if settings.news_enabled else None
+    places = DgisClient(http, settings.dgis_api_key.get_secret_value(), settings.dgis_api_url)
     salons = YclientsClient(
         http, settings.yclients_partner_token.get_secret_value(), settings.yclients_api_url
     )
@@ -77,6 +79,7 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         weather=weather,
         channels=channels,
         salons=salons,
+        places=places,
         limits=ToolLimits(
             web_search_enabled=settings.web_search_enabled,
             web_search_daily_limit=settings.web_search_daily_limit,
@@ -84,6 +87,7 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
             news_enabled=settings.news_enabled,
             news_channel_limit=settings.news_channel_limit,
             news_daily_limit=settings.news_daily_limit,
+            places_daily_limit=settings.places_daily_limit,
         ),
         max_tool_rounds=settings.llm_max_tool_rounds,
         request_timeout=settings.llm_timeout,
@@ -104,6 +108,7 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         else None,
         channels=channels,
         salons=salons,
+        places=places,
         matcher=MailMatcher(client, model=settings.llm_model, service_tier=tier),
         digest=DigestBuilder(
             client, model=settings.news_model, timeout=settings.news_timeout, service_tier=tier

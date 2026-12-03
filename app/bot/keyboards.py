@@ -159,6 +159,13 @@ class WaitCb(CallbackData, prefix="wt"):
     screen: bool = False  # нажато на экране со списком: его нужно обновить на месте
 
 
+class PlaceCb(CallbackData, prefix="pl"):
+    """Кнопка «На карте» под списком мест из 2ГИС."""
+
+    search_id: str
+    index: int
+
+
 class BookingCb(CallbackData, prefix="bk"):
     """Кнопка на экране записей в салоны."""
 

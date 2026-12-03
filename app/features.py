@@ -113,6 +113,7 @@ FEATURES: tuple[Feature, ...] = (
         ),
         commands=("subs",),
     ),
+    Feature("places", "Места рядом (2ГИС)", "📍", ("find_places",)),
     Feature(
         "news",
         "Новости из каналов",

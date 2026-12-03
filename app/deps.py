@@ -16,6 +16,7 @@ from app.alerts import AdminAlerts
 from app.channels import ChannelReader
 from app.config import Settings
 from app.db.base import Database
+from app.dgis import DgisClient
 from app.google.gateway import GoogleGateway
 from app.llm.agent import Agent
 from app.llm.digest import DigestBuilder
@@ -43,6 +44,8 @@ class Deps:
     channels: ChannelReader | None = None
     digest: DigestBuilder | None = None
     telegraph: Telegraph | None = None
+    # Поиск мест в 2ГИС; без ключа клиент «не настроен».
+    places: DgisClient | None = None
     # Онлайн-запись в салоны через YCLIENTS; без ключа партнёра клиент «не настроен».
     salons: YclientsClient | None = None
     # Сверка новых писем с правилами «когда придёт письмо о…»; None — правила о письмах молчат.

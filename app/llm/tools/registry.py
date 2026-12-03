@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.channels import ChannelReader
 from app.db.models import User
+from app.dgis import DgisClient
 from app.errors import AssistantError
 from app.google.gateway import GoogleGateway
 from app.services.users import now_for, tz_of
@@ -85,6 +86,7 @@ class ToolLimits:
     news_enabled: bool = True
     news_channel_limit: int = 6
     news_daily_limit: int = 3
+    places_daily_limit: int = 30
 
 
 @dataclass
@@ -97,6 +99,8 @@ class ToolContext:
     weather: WeatherService
     # Чтение публичных каналов; None — новости на этом боте выключены.
     channels: ChannelReader | None = None
+    # Поиск мест в 2ГИС; None или «не настроен» — на этом боте его нет.
+    places: DgisClient | None = None
     # Онлайн-запись в салоны; None или «не настроен» — на этом боте её нет.
     salons: YclientsClient | None = None
     limits: ToolLimits = field(default_factory=ToolLimits)
@@ -115,6 +119,10 @@ class ToolContext:
     web_queries: list[str] = field(default_factory=list)
     # В этом ходе добавлены каналы для новостей: платная сводка следом сама не запускается.
     news_channels_added: bool = False
+    # Найденные места: бот пришлёт их отдельными сообщениями со списком и кнопками.
+    place_cards: list[str] = field(default_factory=list)
+    # Для поиска «рядом со мной» нужна геопозиция: бот покажет кнопку отправки.
+    location_request: bool = False
     # Для записи в салон нужен телефон: бот покажет кнопку «Поделиться номером».
     contact_request: bool = False
     # В этом ходе функцию заморозили или вернули: набор инструментов нужно собрать заново.

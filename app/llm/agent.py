@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import features
 from app.channels import ChannelReader
 from app.db.models import LlmCall, User
+from app.dgis import DgisClient
 from app.errors import LLMError
 from app.files import Attachment
 from app.google.gateway import GoogleGateway
@@ -53,6 +54,9 @@ from app.weather import WeatherService
 from app.yclients import YclientsClient
 
 log = logging.getLogger(__name__)
+
+# Инструменты, которым нужен ключ 2ГИС.
+PLACES_TOOLS = frozenset({"find_places"})
 
 EMPTY_REPLY = "Не получилось сформулировать ответ. Попробуй переформулировать запрос."
 LLM_ATTEMPTS = 2
@@ -99,6 +103,10 @@ class AgentReply:
     web_queries: list[str] = field(default_factory=list)
     # Для записи в салон не хватает телефона: нужно показать кнопку «Поделиться номером».
     contact_request: bool = False
+    # Сохранённые результаты поиска мест, которые нужно показать списком с кнопками.
+    place_cards: list[str] = field(default_factory=list)
+    # Для поиска «рядом со мной» нужна геопозиция: нужно показать кнопку её отправки.
+    location_request: bool = False
     tools_used: list[str] = field(default_factory=list)
     # Что именно сделали инструменты — с аргументами и результатами.
     calls: list[ToolCall] = field(default_factory=list)
@@ -162,6 +170,7 @@ class Agent:
         weather: WeatherService,
         channels: ChannelReader | None = None,
         salons: YclientsClient | None = None,
+        places: DgisClient | None = None,
         limits: ToolLimits | None = None,
         max_tool_rounds: int = 6,
         request_timeout: float = 45.0,
@@ -188,11 +197,23 @@ class Agent:
         self._weather = weather
         self._channels = channels
         self._salons = salons
+        self._places = places
         self._limits = limits or ToolLimits()
         self._max_tool_rounds = max_tool_rounds
         self._request_timeout = request_timeout
         self._history_max_messages = history_max_messages
         self._history_max_age = history_max_age
+
+    def _allowed_tools(self, user: User) -> set[str]:
+        """Инструменты включённых у человека функций — кроме тех, что на этом боте не настроены.
+
+        Поиск мест без ключа 2ГИС модели не даётся вовсе: тогда вопросы о местах она, как и
+        раньше, отправляет в поиск в интернете.
+        """
+        allowed = features.allowed_tools(user, utcnow())
+        if self._places is None or not self._places.configured:
+            allowed -= PLACES_TOOLS
+        return allowed
 
     async def run(
         self,
@@ -212,6 +233,7 @@ class Agent:
             weather=self._weather,
             channels=self._channels,
             salons=self._salons,
+            places=self._places,
             limits=self._limits,
         )
         account = await self._google.account(session, user.id)
@@ -257,7 +279,7 @@ class Agent:
             {"role": "system", "content": context},
         ]
         # Модель получает инструменты только тех функций, которые у человека включены.
-        allowed = features.allowed_tools(user, utcnow())
+        allowed = self._allowed_tools(user)
         tools = self._registry.schemas(allowed, quick=self._quick_replies)
         tools_used: list[str] = []
         done: list[ToolCall] = []
@@ -349,7 +371,7 @@ class Agent:
                 # Функцию заморозили или вернули прямо в этом ходе: дальше модель работает
                 # уже с новым набором инструментов («включи календарь и покажи завтра»).
                 ctx.features_changed = False
-                allowed = features.allowed_tools(user, utcnow())
+                allowed = self._allowed_tools(user)
                 tools = self._registry.schemas(allowed, quick=self._quick_replies)
         if not answered:
             # Лимит шагов исчерпан: просим итог без новых вызовов инструментов.
@@ -393,6 +415,8 @@ class Agent:
             news_digest=ctx.news_digest,
             web_queries=ctx.web_queries,
             contact_request=ctx.contact_request,
+            place_cards=ctx.place_cards,
+            location_request=ctx.location_request,
             tools_used=tools_used,
             calls=done,
             steps=steps,

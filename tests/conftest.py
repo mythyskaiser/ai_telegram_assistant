@@ -40,6 +40,7 @@ from app.config import Settings
 from app.db.base import Database
 from app.db.models import GoogleAccount, User
 from app.deps import Deps
+from app.dgis import DgisClient
 from app.google.gateway import GoogleGateway
 from app.google.oauth import SCOPES, GoogleOAuth, TokenCipher
 from app.llm.agent import Agent
@@ -52,6 +53,7 @@ from app.telegraph import Telegraph
 from app.timeutils import utcnow
 from app.weather import WeatherService
 from app.yclients import YclientsClient
+from tests.fake_dgis import FakeDgis
 from tests.fake_google import FakeGoogle
 from tests.fake_telegram_web import FakeChannels, FakeTelegraph
 from tests.fake_weather import FakeWeather, fake_internet
@@ -230,6 +232,11 @@ class UpdateFactory:
         if owner is not None:
             contact["user_id"] = owner
         await self._feed({"message": self._message(USER_ID, contact=contact)})
+
+    async def location(self, latitude: float, longitude: float) -> None:
+        """Геопозиция, которой человек делится кнопкой Telegram."""
+        point = {"latitude": latitude, "longitude": longitude}
+        await self._feed({"message": self._message(USER_ID, location=point)})
 
     async def voice(self, duration: int = 3, user_id: int = USER_ID) -> None:
         voice = {"file_id": "f1", "file_unique_id": "u1", "duration": duration, "file_size": 1000}
@@ -494,6 +501,12 @@ def match_llm() -> FakeMatchLLM:
 
 
 @pytest.fixture
+def dgis() -> FakeDgis:
+    """Подставной справочник 2ГИС."""
+    return FakeDgis()
+
+
+@pytest.fixture
 def yclients() -> FakeYclients:
     """Подставной сервис записи в салоны."""
     return FakeYclients()
@@ -512,6 +525,7 @@ async def deps(
     digest_llm: FakeDigestLLM,
     match_llm: FakeMatchLLM,
     yclients: FakeYclients,
+    dgis: FakeDgis,
 ) -> AsyncIterator[Deps]:
     """Зависимости приложения с подменёнными внешними сервисами.
 
@@ -521,7 +535,9 @@ async def deps(
     global _SHARED_DEPS, _DISPATCHER
     db = Database(settings.database_url)
     await db.create_schema()
-    http = httpx.AsyncClient(transport=fake_internet(google, weather, site, telegraph, yclients))
+    http = httpx.AsyncClient(
+        transport=fake_internet(google, weather, site, telegraph, yclients, dgis)
+    )
     oauth = GoogleOAuth(
         client_id=settings.google_client_id,
         client_secret=settings.google_client_secret.get_secret_value(),
@@ -538,6 +554,7 @@ async def deps(
     weather_service = WeatherService(http)
     reader = ChannelReader(http, page_delay=0)
     salons = YclientsClient(http, yclients.token)
+    places = DgisClient(http, dgis.key)
     agent = Agent(  # type: ignore[arg-type]
         llm,
         model="test-model",
@@ -546,6 +563,7 @@ async def deps(
         weather=weather_service,
         channels=reader,
         salons=salons,
+        places=places,
         limits=ToolLimits(
             web_search_enabled=settings.web_search_enabled,
             web_search_daily_limit=settings.web_search_daily_limit,
@@ -553,6 +571,7 @@ async def deps(
             news_enabled=settings.news_enabled,
             news_channel_limit=settings.news_channel_limit,
             news_daily_limit=settings.news_daily_limit,
+            places_daily_limit=settings.places_daily_limit,
         ),
     )
     fresh = Deps(
@@ -561,6 +580,7 @@ async def deps(
         web=WebSearch(search, model="perplexity/sonar"),  # type: ignore[arg-type]
         channels=reader,
         salons=salons,
+        places=places,
         digest=DigestBuilder(digest_llm, model="news-model"),  # type: ignore[arg-type]
         matcher=MailMatcher(match_llm, model="match-model"),  # type: ignore[arg-type]
         telegraph=Telegraph(http),

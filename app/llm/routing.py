@@ -45,6 +45,7 @@ READ_TOOLS: frozenset[str] = frozenset(
         "list_rules",
         "find_salon",
         "find_booking_slots",
+        "find_places",
     }
 )
 

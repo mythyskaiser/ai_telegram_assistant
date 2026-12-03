@@ -100,6 +100,11 @@ class User(Base):
     family_calendar_id: Mapped[str | None] = mapped_column(String(255))
     family_calendar_name: Mapped[str | None] = mapped_column(String(255))
 
+    # Последняя геопозиция, которой человек поделился для поиска «рядом со мной», и когда.
+    geo_lat: Mapped[float | None] = mapped_column()
+    geo_lon: Mapped[float | None] = mapped_column()
+    geo_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
+
     # Запись в салоны: телефон цифрами («79161502239»), имя и почта, которые бот передаёт
     # салону. Имя по умолчанию берётся из Telegram, почта — только если человек её назвал.
     phone: Mapped[str | None] = mapped_column(String(20))
@@ -332,6 +337,22 @@ class Waiting(Base):
     sent_after: Mapped[bool] = mapped_column(default=False, server_default="0")
     created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
     closed_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
+
+
+class PlaceSearch(Base):
+    """Поиск мест в 2ГИС: найденное хранится недолго — по нему работают кнопки «На карте»."""
+
+    __tablename__ = "place_searches"
+
+    id: Mapped[str] = mapped_column(String(16), primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    query: Mapped[str] = mapped_column(String(200))
+    # Где искали, словами: «рядом с тобой», «Якутск».
+    label: Mapped[str] = mapped_column(String(200), default="")
+    places: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
 
 
 class SavedSalon(Base):

@@ -886,10 +886,10 @@ def test_tool_count_and_schema_size() -> None:
 
     # Столько инструментов получает человек, который ничего не включал и не замораживал.
     schemas = registry.schemas(DEFAULT_TOOLS)
-    assert len(schemas) == 55
+    assert len(schemas) == 56
     # Список открывает инструмент чтения: с изменяющим в начале модель делала лишние вызовы.
     assert schemas[0]["function"]["name"] == "get_calendar_events"
-    assert len(json.dumps(schemas, ensure_ascii=False)) < 48_500
+    assert len(json.dumps(schemas, ensure_ascii=False)) < 50_500
     # Режим «ответ вместе с действием» добавляет два параметра простым действиям.
     quick = registry.schemas(DEFAULT_TOOLS, quick=True)
-    assert len(json.dumps(quick, ensure_ascii=False)) < 57_000
+    assert len(json.dumps(quick, ensure_ascii=False)) < 59_500

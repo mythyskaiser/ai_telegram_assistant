@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot import booking as booking_view
 from app.bot import nextsteps
+from app.bot import places as places_view
 from app.bot.formatting import esc
 from app.bot.handlers.confirm import confirm_by_words
 from app.bot.handlers.feedback import forward_feedback
@@ -108,6 +109,11 @@ async def process_text(
     if reply.news_digest:
         # Сводка готовится около минуты — в фоне, чтобы бот оставался доступен.
         deps.spawn(run_digest(deps, user.id, "request"))
+    # Места из 2ГИС приходят списком с рейтингом и кнопками — его собирает бот, а не модель.
+    await places_view.send_cards(deps, session, user, reply.place_cards)
+    if reply.location_request:
+        # Для поиска «рядом» нужна геопозиция: её передаёт сам Telegram по кнопке.
+        await message.answer(places_view.ASK_LOCATION, reply_markup=places_view.location_keyboard())
     if "set_booking_contact" in reply.tools_used and not reply.contact_request:
         # Номер назван словами: кнопка «Поделиться номером» больше не нужна — возвращаем меню.
         await message.answer(booking_view.MENU_BACK, reply_markup=main_menu(user))
