@@ -106,6 +106,8 @@ class Step:
     answered_with_action: bool = False
     # Модель не ответила: сработал её фильтр содержания.
     refused: bool = False
+    # Основной сервис моделей отказал, и шаг выполнила запасная модель: что с ним случилось.
+    fallback: str | None = None
 
 
 def total_cost(steps: list[Step]) -> float | None:

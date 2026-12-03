@@ -28,6 +28,7 @@ from app.google.oauth import GoogleOAuth, TokenCipher
 from app.llm.agent import Agent, create_llm_client
 from app.llm.digest import DigestBuilder
 from app.llm.matcher import MailMatcher
+from app.llm.providers import Backup
 from app.llm.tier import ServiceTier
 from app.llm.tools import registry
 from app.llm.tools.registry import ToolLimits
@@ -67,11 +68,28 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         timeout=settings.llm_timeout,
     )
     tier = ServiceTier(settings.llm_service_tier)
+    backup = None
+    if settings.backup_configured:
+        backup = Backup(
+            create_llm_client(
+                base_url=settings.llm_backup_base_url,
+                api_key=settings.llm_backup_api_key.get_secret_value(),
+                timeout=settings.llm_timeout,
+            ),
+            model=settings.llm_backup_model,
+            tier=ServiceTier(settings.llm_backup_service_tier),
+            memory=settings.llm_backup_retry_minutes * 60,
+            probe_after=settings.llm_probe_after,
+        )
+    # Всё, кроме самого диалога, идёт через запасной сервис, если он задан.
+    side_client = backup.client if backup else client
+    side_tier = backup.tier if backup else tier
     agent = Agent(
         client,
         model=settings.llm_model,
         strong_model=settings.llm_strong_model,
         service_tier=tier,
+        backup=backup,
         repeat_after=settings.llm_repeat_after,
         quick_replies=settings.llm_quick_replies,
         registry=registry,
@@ -103,15 +121,22 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         weather=weather,
         agent=agent,
         stt=build_transcriber(settings),
-        web=WebSearch(client, model=settings.web_search_model, timeout=settings.llm_timeout)
+        web=WebSearch(side_client, model=settings.web_search_model, timeout=settings.llm_timeout)
         if settings.web_search_enabled
         else None,
         channels=channels,
         salons=salons,
         places=places,
-        matcher=MailMatcher(client, model=settings.llm_model, service_tier=tier),
+        matcher=MailMatcher(
+            side_client,
+            model=backup.model if backup else settings.llm_model,
+            service_tier=side_tier,
+        ),
         digest=DigestBuilder(
-            client, model=settings.news_model, timeout=settings.news_timeout, service_tier=tier
+            side_client,
+            model=settings.news_model,
+            timeout=settings.news_timeout,
+            service_tier=side_tier,
         )
         if settings.news_enabled
         else None,
@@ -141,6 +166,8 @@ def _models_line(settings: Settings) -> str:
         line += f" (сложные просьбы — {strong})"
     if settings.llm_service_tier:
         line += f", тариф {settings.llm_service_tier}"
+    if settings.backup_configured:
+        line += f"; запасной сервис — {settings.llm_backup_model}"
     return line
 
 
@@ -211,6 +238,7 @@ async def run(settings: Settings | None = None, *, handle_signals: bool = True) 
                     secrets=[
                         settings.bot_token.get_secret_value(),
                         settings.llm_api_key.get_secret_value(),
+                        settings.llm_backup_api_key.get_secret_value(),
                         settings.google_client_secret.get_secret_value(),
                         settings.token_encryption_key.get_secret_value(),
                     ],

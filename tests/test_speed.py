@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import openai
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import select
 
 from app import main
@@ -19,9 +20,10 @@ from app.db.models import ChatMessage, LlmCall, Reminder, User
 from app.deps import Deps
 from app.errors import LLMError
 from app.files import Attachment
-from app.llm import routing
+from app.llm import providers, routing
 from app.llm.agent import REFUSED_REPLY
 from app.llm.digest import DigestBuilder
+from app.llm.providers import Backup
 from app.llm.tier import ServiceTier
 from app.llm.tools import registry
 from app.llm.tools.registry import FINISHED, REPLY
@@ -32,6 +34,7 @@ from tests.conftest import USER_ID, FakeDigestLLM, FakeLLM, FakeTelegram, Update
 
 MAIN = "test-model"
 STRONG = "strong-model"
+SPARE = "spare-model"
 REQUEST = httpx.Request("POST", "https://llm.test/chat/completions")
 
 
@@ -70,6 +73,14 @@ def alarm_in(user: User, hours: int, **marks: Any) -> tuple[str, dict[str, Any]]
 def strong(deps: Deps) -> None:
     """У бота есть старшая модель для сложных просьб."""
     deps.agent._strong_model = STRONG
+
+
+@pytest.fixture
+def spare(deps: Deps) -> FakeLLM:
+    """У бота есть запасной сервис моделей: отдельный клиент и своя модель."""
+    service = FakeLLM()
+    deps.agent._backup = Backup(service, model=SPARE)  # type: ignore[arg-type]
+    return service
 
 
 @pytest.fixture
@@ -230,6 +241,195 @@ def test_startup_line_names_both_models(settings: Settings) -> None:
         update={"llm_model": "a/fast", "llm_strong_model": "", "llm_service_tier": ""}
     )
     assert main._models_line(plain) == "a/fast"
+
+
+# --- запасной сервис моделей ---
+
+
+async def test_main_service_talks_and_the_backup_one_serves_the_strong_model(
+    deps: Deps, user: User, llm: FakeLLM, spare: FakeLLM, strong: None
+) -> None:
+    # Обычная просьба целиком остаётся на основном сервисе.
+    llm.call(milk()).say("Добавил молоко.")
+    reply = await ask(deps, user, "добавь молоко")
+    assert reply.text == "Добавил молоко." and models(llm) == [MAIN, MAIN]
+    assert spare.requests == [] and all(step.fallback is None for step in reply.steps)
+
+    # Сложный шаг решает старшая модель — она живёт на запасном сервисе.
+    llm.call(("forget_conversation", {}))
+    spare.say("Что именно забыть?")
+    reply = await ask(deps, user, "забудь это")
+    assert reply.text == "Что именно забыть?"
+    assert models(llm) == [MAIN, MAIN, MAIN] and models(spare) == [STRONG]
+    assert reply.steps[1].fallback is None
+
+    # Фото основной сервис не видит вовсе: с ним сразу работает старшая модель.
+    photo = Attachment(kind="image", name="фото.jpg", data=b"12345", mime="image/jpeg")
+    spare.say("На фото кот.")
+    reply = await ask(deps, user, "что на фото?", [photo])
+    assert reply.text == "На фото кот." and len(llm.requests) == 3
+    assert models(spare) == [STRONG, STRONG]
+
+
+async def test_backup_model_answers_when_the_main_service_fails(
+    deps: Deps, user: User, llm: FakeLLM, spare: FakeLLM, caplog: pytest.LogCaptureFixture
+) -> None:
+    def said_about_failure(level: int) -> list[str]:
+        return [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == level and "основной сервис моделей отказал" in record.getMessage()
+        ]
+
+    # У основного сервиса кончилась квота: тот же шаг выполняет запасная модель.
+    llm.fail(refusal(429))
+    spare.call(milk()).say("Добавил молоко.")
+    reply = await ask(deps, user, "добавь молоко")
+    assert reply.text == "Добавил молоко." and await shopping(deps) == ["Молоко"]
+    assert models(llm) == [MAIN] and models(spare) == [SPARE, SPARE]
+    first, second = reply.steps
+    assert first.model == SPARE and first.fallback == "LLM вернула ошибку 429"
+    # Второй шаг основной сервис уже не спрашивает: он только что отказал.
+    assert second.model == SPARE and second.fallback == providers.RESTING
+    assert (
+        "Основной сервис моделей не сработал (LLM вернула ошибку 429): шаг выполнила запасная "
+        "модель." in format_trace(reply.steps)
+    )
+    # Разработчик узнаёт об отказе: это ошибка в журнале, а не тихая замена.
+    assert len(said_about_failure(40)) == 1 and SPARE in said_about_failure(40)[0]
+
+    # Пока отказ свеж, диалог ведёт запасная модель, а основной сервис не трогают.
+    spare.say("Привет!")
+    assert (await ask(deps, user, "привет")).text == "Привет!" and len(llm.requests) == 1
+
+    # Время прошло: основной сервис пробуют снова. Он всё ещё молчит — это уже не новость.
+    backup = deps.agent._backup
+    assert backup is not None
+    backup._down_until = 0.0
+    llm.fail(refusal(429))
+    spare.say("Снова я.")
+    assert (await ask(deps, user, "ау")).text == "Снова я." and len(llm.requests) == 2
+    assert len(said_about_failure(40)) == 1 and len(said_about_failure(30)) == 1
+
+    # Сервис вернулся: отвечает опять он, и следующий отказ снова будет новостью.
+    backup._down_until = 0.0
+    llm.say("Я на месте.")
+    reply = await ask(deps, user, "ты тут?")
+    assert reply.text == "Я на месте." and reply.steps[0].model == MAIN
+    assert reply.steps[0].fallback is None and not backup.main_down
+    assert backup.main_failed() is True
+
+
+async def test_silent_main_service_is_waited_for_only_once(
+    deps: Deps, user: User, llm: FakeLLM, spare: FakeLLM
+) -> None:
+    deps.agent._request_timeout = 0.2
+    llm.hang()
+    spare.say("Привет!")
+    reply = await ask(deps, user, "привет")
+    # Без запасного сервиса бот ждал бы основной дважды; с ним — один раз.
+    assert reply.text == "Привет!" and len(llm.requests) == 1
+    assert reply.steps[0].fallback == "LLM не ответила вовремя" and reply.steps[0].seconds >= 0.2
+
+
+async def test_idle_main_service_is_checked_with_a_tiny_request_first(
+    deps: Deps, user: User, llm: FakeLLM, spare: FakeLLM
+) -> None:
+    backup = deps.agent._backup
+    assert backup is not None
+    backup.probe_after = 60.0
+
+    # Сервис давно не отвечал: сначала крошечный запрос, и только потом настоящий.
+    llm.say("ок").say("Привет!")
+    assert (await ask(deps, user, "привет")).text == "Привет!"
+    probe, real = llm.requests
+    assert probe["max_tokens"] == 1 and "tools" not in probe and len(probe["messages"]) == 1
+    assert len(str(probe)) < 200 and len(real["tools"]) > 40
+    # Он только что ответил: следующий запрос идёт без проверки.
+    llm.say("Слушаю.")
+    assert (await ask(deps, user, "ау")).text == "Слушаю." and len(llm.requests) == 3
+
+    # Простой: первый проверочный запрос не прошёл, второй прошёл — отвечает основной сервис.
+    backup._answered_at -= 120
+    llm.fail(refusal(502)).say("ок").say("Я тут.")
+    reply = await ask(deps, user, "ты тут?")
+    assert reply.text == "Я тут." and reply.steps[0].fallback is None and spare.requests == []
+    assert [r.get("max_tokens") for r in llm.requests[3:]] == [1, 1, None]
+
+    # Простой, и сервис не отвечает совсем: настоящий большой запрос ему не отправляют.
+    backup._answered_at -= 120
+    llm.fail(refusal(502)).fail(refusal(502))
+    spare.say("Отвечаю за него.")
+    reply = await ask(deps, user, "а теперь?")
+    assert reply.text == "Отвечаю за него." and reply.steps[0].fallback == providers.PROBE_FAILED
+    assert [r.get("max_tokens") for r in llm.requests[6:]] == [1, 1] and backup.main_down
+
+
+async def test_main_service_can_be_left_alone_until_restart(
+    deps: Deps, user: User, llm: FakeLLM, spare: FakeLLM, caplog: pytest.LogCaptureFixture
+) -> None:
+    backup = deps.agent._backup
+    assert backup is not None
+    backup.memory = 0.0
+    llm.fail(refusal(502))
+    spare.say("Привет!").say("И снова привет.")
+    assert (await ask(deps, user, "привет")).text == "Привет!"
+    assert "до перезапуска бота диалог ведёт запасная модель" in caplog.text
+    # Сколько бы ни прошло времени, основной сервис больше не спрашивают.
+    backup._down_until -= 10**9
+    assert backup.main_down
+    assert (await ask(deps, user, "ещё раз")).text == "И снова привет." and len(llm.requests) == 1
+
+
+async def test_both_services_failing_is_reported_to_the_person(
+    deps: Deps, user: User, llm: FakeLLM, spare: FakeLLM
+) -> None:
+    llm.fail(refusal(500))
+    spare.fail(refusal(500))
+    with pytest.raises(LLMError, match="500"):
+        await ask(deps, user, "привет")
+    assert len(llm.requests) == 1 and len(spare.requests) == 1
+
+
+async def test_backup_settings_reach_every_part_of_the_bot(deps: Deps, settings: Settings) -> None:
+    plain = main.build_deps(settings, deps.bot, deps.db, deps.http)
+    assert plain.agent._backup is None and plain.matcher is not None and plain.web is not None
+    assert plain.matcher._client is plain.agent._client is plain.web._client
+
+    both = settings.model_copy(
+        update={
+            "llm_base_url": "https://giga.test/v1",
+            "llm_model": "giga/main",
+            "llm_service_tier": "",
+            "llm_backup_base_url": "https://spare.test/v1",
+            "llm_backup_api_key": SecretStr("spare-key-123"),
+            "llm_backup_model": "spare/model",
+            "llm_backup_service_tier": "priority",
+            "llm_backup_retry_minutes": 30.0,
+            "llm_probe_after": 60.0,
+        }
+    )
+    built = main.build_deps(both, deps.bot, deps.db, deps.http)
+    backup = built.agent._backup
+    assert backup is not None and backup.model == "spare/model" and backup.tier.name == "priority"
+    assert backup.memory == 1800.0 and backup.probe_after == 60.0 and backup.probe_due
+    assert plain.settings.llm_probe_after == 0.0 and plain.settings.llm_backup_retry_minutes == 10
+    assert str(built.agent._client.base_url).startswith("https://giga.test")
+    assert str(backup.client.base_url).startswith("https://spare.test")
+    assert built.agent._tier.name == ""
+    # Сводка, поиск и разбор писем основной сервис не трогают: его квота — для диалога.
+    assert built.matcher is not None and built.web is not None and built.digest is not None
+    assert built.matcher._client is backup.client and built.matcher._model == "spare/model"
+    assert built.web._client is backup.client and built.digest._client is backup.client
+    assert main._models_line(both) == (
+        "giga/main (сложные просьбы — openai/gpt-6-luna-pro); запасной сервис — spare/model"
+    )
+
+    # Запасной сервис задаётся целиком: адрес без ключа и модели — ошибка в настройках.
+    base = {name: getattr(settings, name) for name in Settings.model_fields}
+    with pytest.raises(ValueError, match="задан не полностью"):
+        Settings(_env_file=None, **{**base, "llm_backup_base_url": "https://spare.test/v1"})
+    assert not settings.backup_configured and both.backup_configured
 
 
 # --- ускоренный тариф ---

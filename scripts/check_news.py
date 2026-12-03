@@ -71,6 +71,9 @@ class NewsSettings(BaseSettings):
 
     llm_base_url: str = "https://routerai.ru/api/v1"
     llm_api_key: SecretStr
+    # Сводку, как и в боте, пишет запасной сервис моделей, если он задан.
+    llm_backup_base_url: str = ""
+    llm_backup_api_key: SecretStr = SecretStr("")
     news_model: str = "openai/gpt-6-luna"
     news_timeout: float = 180.0
     news_main_stories: int = 25
@@ -113,8 +116,12 @@ async def run(references: list[str], hours: float, publish: bool) -> int:
 
         builder = DigestBuilder(
             create_llm_client(
-                base_url=settings.llm_base_url,
-                api_key=settings.llm_api_key.get_secret_value(),
+                base_url=settings.llm_backup_base_url or settings.llm_base_url,
+                api_key=(
+                    settings.llm_backup_api_key
+                    if settings.llm_backup_base_url
+                    else settings.llm_api_key
+                ).get_secret_value(),
                 timeout=settings.news_timeout,
             ),
             model=settings.news_model,

@@ -61,6 +61,7 @@ from app.google.gmail import EmailMeta
 from app.google.oauth import SCOPES, GoogleOAuth, TokenCipher
 from app.llm.agent import Agent, AgentReply, create_llm_client
 from app.llm.matcher import MailMatcher
+from app.llm.providers import Backup
 from app.llm.tier import ServiceTier
 from app.llm.tools import registry
 from app.services import (
@@ -102,6 +103,13 @@ class LLMSettings(BaseSettings):
     llm_repeat_after: float = 20.0
     llm_quick_replies: bool = True
     llm_timeout: float = 45.0
+    # Запасной сервис моделей: как в боте, задаётся целиком или не задаётся вовсе.
+    llm_backup_base_url: str = ""
+    llm_backup_api_key: SecretStr = SecretStr("")
+    llm_backup_model: str = ""
+    llm_backup_service_tier: str = ""
+    llm_backup_retry_minutes: float = 10.0
+    llm_probe_after: float = 0.0
 
 
 @dataclass
@@ -1963,6 +1971,19 @@ async def run(first: int, last: int) -> int:
                 client_id="check", client_secret="check", redirect_uri="http://localhost/cb",
                 http=http, cipher=cipher,
             )  # fmt: skip
+            backup = None
+            if settings.llm_backup_base_url and settings.llm_backup_model:
+                backup = Backup(
+                    create_llm_client(
+                        base_url=settings.llm_backup_base_url,
+                        api_key=settings.llm_backup_api_key.get_secret_value(),
+                        timeout=settings.llm_timeout,
+                    ),
+                    model=settings.llm_backup_model,
+                    tier=ServiceTier(settings.llm_backup_service_tier),
+                    memory=settings.llm_backup_retry_minutes * 60,
+                    probe_after=settings.llm_probe_after,
+                )
             agent = Agent(
                 create_llm_client(
                     base_url=settings.llm_base_url,
@@ -1972,6 +1993,7 @@ async def run(first: int, last: int) -> int:
                 model=settings.llm_model,
                 strong_model=settings.llm_strong_model,
                 service_tier=ServiceTier(settings.llm_service_tier),
+                backup=backup,
                 repeat_after=settings.llm_repeat_after,
                 quick_replies=settings.llm_quick_replies,
                 registry=registry,
@@ -2035,21 +2057,29 @@ async def run(first: int, last: int) -> int:
                 await session.commit()
 
             world = World(db=db, google=google, salons=salons, dgis=dgis, places_on=places_on)
+            # Письма для правил, как и в боте, разбирает запасной сервис, если он задан.
             world.matcher = MailMatcher(
-                create_llm_client(
+                backup.client
+                if backup
+                else create_llm_client(
                     base_url=settings.llm_base_url,
                     api_key=settings.llm_api_key.get_secret_value(),
                     timeout=settings.llm_timeout,
                 ),
-                model=settings.llm_model,
-                service_tier=ServiceTier(settings.llm_service_tier),
+                model=backup.model if backup else settings.llm_model,
+                service_tier=backup.tier if backup else ServiceTier(settings.llm_service_tier),
             )
             strong = settings.llm_strong_model
             print(
                 f"Модель: {settings.llm_model}"
                 + (f" (сложные просьбы — {strong})" if strong else "")
                 + f" · {settings.llm_base_url}\n"
-                f"Тариф: {settings.llm_service_tier or 'обычный'} · ответ вместе с действием: "
+                + (
+                    f"Запасной сервис: {backup.model} · {settings.llm_backup_base_url}\n"
+                    if backup
+                    else ""
+                )
+                + f"Тариф: {settings.llm_service_tier or 'обычный'} · ответ вместе с действием: "
                 f"{'да' if settings.llm_quick_replies else 'нет'}\n"
             )
             for number, scenario in enumerate(SCENARIOS, start=1):
@@ -2130,6 +2160,7 @@ async def play(number: int, scenario: Scenario, agent: Agent, world: World) -> b
             usage = step.usage
             notes = [
                 f"передано старшей: {step.handed_over}" if step.handed_over else "",
+                f"запасной сервис: {step.fallback}" if step.fallback else "",
                 "ответ вместе с действием" if step.answered_with_action else "",
                 "запрос повторён" if step.repeated else "",
             ]

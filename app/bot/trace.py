@@ -59,6 +59,11 @@ def format_trace(steps: Sequence[Step]) -> str:
         if usage.cost is not None:
             line += f" · {usage.cost:.3f} ₽"
         lines = [line]
+        if step.fallback:
+            lines.append(
+                f"Основной сервис моделей не сработал ({_esc(step.fallback)}): шаг выполнила "
+                "запасная модель."
+            )
         if step.repeated:
             lines.append("Ответа долго не было: запрос отправлен ещё раз, взят первый ответ.")
         if step.handed_over and step.proposed:

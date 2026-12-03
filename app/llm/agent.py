@@ -22,7 +22,7 @@ from app.dgis import DgisClient
 from app.errors import LLMError
 from app.files import Attachment
 from app.google.gateway import GoogleGateway
-from app.llm import routing
+from app.llm import providers, routing
 from app.llm.prompts import SYSTEM_RULES, build_context
 from app.llm.tier import ServiceTier
 from app.llm.tools.registry import (
@@ -185,13 +185,16 @@ class Agent:
         service_tier: ServiceTier | None = None,
         repeat_after: float = 0.0,
         quick_replies: bool = False,
+        backup: providers.Backup | None = None,
     ) -> None:
         """`strong_model` — модель для сложных просьб (см. app.llm.routing); пусто — всё делает
         основная. `service_tier` — тариф провайдера. `repeat_after` — через сколько секунд
         без ответа отправить тот же запрос ещё раз; 0 — не отправлять. `quick_replies` —
-        «ответ вместе с действием» (см. app.llm.tools.registry.QUICK_PARAMS).
+        «ответ вместе с действием» (см. app.llm.tools.registry.QUICK_PARAMS). `backup` —
+        запасной сервис моделей (см. app.llm.providers).
         """
         self._client = client
+        self._backup = backup
         self._model = model
         self._strong_model = strong_model if strong_model and strong_model != model else ""
         self._tier = service_tier or ServiceTier()
@@ -485,9 +488,15 @@ class Agent:
                 replies.append(reply.strip())
         return "\n".join(replies) if replies else None
 
+    def _service(self, model: str) -> tuple[AsyncOpenAI, ServiceTier]:
+        """Через какой сервис идёт запрос к модели: основной — только для основной модели."""
+        if self._backup is not None and model != self._model:
+            return self._backup.client, self._backup.tier
+        return self._client, self._tier
+
     async def _ask(
-        self, model: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-        tool_choice: str,
+        self, service: tuple[AsyncOpenAI, ServiceTier], model: str,
+        messages: list[dict[str, Any]], tools: list[dict[str, Any]], tool_choice: str,
     ) -> tuple[Any, bool]:  # fmt: skip
         """Запрос к модели со страховкой от зависания. Возвращает ответ и признак повтора.
 
@@ -496,9 +505,11 @@ class Agent:
         пришедший первым. Выполняется при этом только он, так что действие не повторится.
         """
 
+        client, tier = service
+
         def send() -> Any:
-            return self._tier.create(
-                self._client, model=model, messages=messages, tools=tools, tool_choice=tool_choice
+            return tier.create(
+                client, model=model, messages=messages, tools=tools, tool_choice=tool_choice
             )
 
         if self._repeat_after <= 0:
@@ -538,26 +549,96 @@ class Agent:
         number: int = 1,
         model: str | None = None,
     ) -> tuple[Any, Step]:
-        """Один запрос к модели с жёстким пределом ожидания и одним повтором.
+        """Один шаг ответа: запрос к модели и учёт этого шага — время, токены, стоимость.
 
-        Возвращает сообщение модели и учёт этого шага: время, токены, стоимость.
+        Шаг основной модели при отказе основного сервиса выполняет запасная модель через
+        запасной сервис, если он задан (см. app.llm.providers).
+        """
+        model = model or self._model
+        started = time.monotonic()
+        backup = self._backup
+        if backup is None or model != self._model:
+            return await self._request(
+                self._service(model), model, messages, tools, tool_choice,
+                number=number, started=started,
+            )  # fmt: skip
+        reason = providers.RESTING
+        if not backup.main_down:
+            try:
+                if backup.probe_due and not await self._main_alive():
+                    raise LLMError(providers.PROBE_FAILED)
+                # Когда есть запасной сервис, основной не ждут дважды: так ответ придёт раньше.
+                result = await self._request(
+                    (self._client, self._tier), model, messages, tools, tool_choice,
+                    number=number, started=started, attempts=1,
+                )  # fmt: skip
+            except LLMError as exc:
+                reason = str(exc).rstrip(".")
+                # О первом отказе разработчик узнаёт сразу; повторные — уже не новость.
+                log.log(
+                    logging.ERROR if backup.main_failed() else logging.WARNING,
+                    "основной сервис моделей отказал (%s): %s диалог ведёт запасная модель %s",
+                    reason, backup.rest, backup.model,
+                )  # fmt: skip
+            else:
+                backup.main_answered()
+                return result
+        message, step = await self._request(
+            (backup.client, backup.tier), backup.model, messages, tools, tool_choice,
+            number=number, started=started,
+        )  # fmt: skip
+        step.fallback = reason
+        return message, step
+
+    async def _main_alive(self) -> bool:
+        """Крошечный запрос основному сервису: отвечает ли он (см. app.llm.providers)."""
+        for attempt in range(1, providers.PROBE_ATTEMPTS + 1):
+            try:
+                async with asyncio.timeout(providers.PROBE_TIMEOUT):
+                    await self._client.chat.completions.create(
+                        model=self._model,
+                        messages=[{"role": "user", "content": "Привет"}],
+                        max_tokens=1,
+                    )
+                return True
+            except (TimeoutError, openai.APIError) as exc:
+                log.warning(
+                    "основной сервис моделей не ответил на проверочный запрос "
+                    "(попытка %d из %d): %s",
+                    attempt, providers.PROBE_ATTEMPTS, exc,
+                )  # fmt: skip
+        return False
+
+    async def _request(
+        self,
+        service: tuple[AsyncOpenAI, ServiceTier],
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        tool_choice: str,
+        *,
+        number: int,
+        started: float,
+        attempts: int = LLM_ATTEMPTS,
+    ) -> tuple[Any, Step]:
+        """Один запрос к модели с жёстким пределом ожидания и одним повтором.
 
         Таймаут HTTP-клиента ограничивает паузу между порциями данных, а не весь запрос,
         поэтому зависшее соединение могло бы держать пользователя минутами. Здесь попытка
         обрывается целиком, а повтор идёт уже по новому соединению.
         """
-        model = model or self._model
-        started = time.monotonic()
-        for attempt in range(1, LLM_ATTEMPTS + 1):
+        for attempt in range(1, attempts + 1):
             try:
                 async with asyncio.timeout(self._request_timeout):
-                    response, repeated = await self._ask(model, messages, tools, tool_choice)
+                    response, repeated = await self._ask(
+                        service, model, messages, tools, tool_choice
+                    )
             except (TimeoutError, openai.APITimeoutError) as exc:
                 log.warning(
-                    "LLM не ответила за %.0f с (попытка %d из %d)",
-                    self._request_timeout, attempt, LLM_ATTEMPTS,
+                    "LLM (%s) не ответила за %.0f с (попытка %d из %d)",
+                    model, self._request_timeout, attempt, attempts,
                 )  # fmt: skip
-                if attempt == LLM_ATTEMPTS:
+                if attempt == attempts:
                     raise LLMError("LLM не ответила вовремя.") from exc
                 continue
             except openai.AuthenticationError as exc:

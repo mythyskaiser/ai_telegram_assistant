@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cryptography.fernet import Fernet
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -44,6 +44,25 @@ class Settings(BaseSettings):
     llm_quick_replies: bool = True
     # Предел ожидания одного ответа модели в секундах; после него запрос повторяется один раз.
     llm_timeout: float = 45.0
+    # --- Запасной сервис моделей (необязательно; см. app.llm.providers) ---
+    # Нужен, когда у основного сервиса ограниченная квота или в нём нет нужных моделей. Если
+    # он задан, основной сервис отвечает только в диалоге моделью LLM_MODEL, а через запасной
+    # идут старшая модель, сводка новостей, поиск в интернете и разбор писем для правил.
+    # Когда основной отказывает (кончилась квота, сервис недоступен), диалог десять минут
+    # ведёт LLM_BACKUP_MODEL, потом бот пробует основной снова.
+    llm_backup_base_url: str = ""
+    llm_backup_api_key: SecretStr = SecretStr("")
+    llm_backup_model: str = ""
+    # Тариф обработки у запасного сервиса; смысл тот же, что у LLM_SERVICE_TIER.
+    llm_backup_service_tier: str = ""
+    # Через сколько минут после отказа снова пробовать основной сервис. 0 — не пробовать до
+    # перезапуска бота: так спокойнее, если сервис списывает квоту и за неудачные запросы.
+    llm_backup_retry_minutes: float = 10.0
+    # Проверочный запрос: если основной сервис не отвечал дольше стольких секунд, перед
+    # настоящим запросом ему уходит крошечный. Нужен сервисам, которые после простоя отвечают
+    # ошибкой и списывают квоту за неудачные запросы: отказ крошечного запроса почти ничего
+    # не стоит. 0 — выключено. Работает только вместе с запасным сервисом.
+    llm_probe_after: float = 0.0
     llm_max_tool_rounds: int = 6
     history_max_messages: int = 30
     history_max_age_minutes: int = 180
@@ -157,6 +176,24 @@ class Settings(BaseSettings):
                 'import Fernet; print(Fernet.generate_key().decode())"'
             ) from exc
         return value
+
+    @model_validator(mode="after")
+    def _check_backup(self) -> Settings:
+        given = (
+            bool(self.llm_backup_base_url),
+            bool(self.llm_backup_api_key.get_secret_value()),
+            bool(self.llm_backup_model),
+        )
+        if any(given) and not all(given):
+            raise ValueError(
+                "запасной сервис моделей задан не полностью: нужны все три настройки — "
+                "LLM_BACKUP_BASE_URL, LLM_BACKUP_API_KEY и LLM_BACKUP_MODEL"
+            )
+        return self
+
+    @property
+    def backup_configured(self) -> bool:
+        return bool(self.llm_backup_base_url)
 
     @property
     def google_configured(self) -> bool:
