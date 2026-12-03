@@ -408,6 +408,17 @@ async def _place_searches(world: World) -> list[PlaceSearch]:
         return list((await session.scalars(stmt)).all())
 
 
+async def a_known_diet(world: World) -> None:
+    """Ассистент помнит о человеке факт, который легко приплести к запросу о еде.
+
+    Искать нужно то, что человек назвал: запрос «суши с вегетарианскими роллами» вместо
+    «суши» справочник может не понять, и человек останется без ответа.
+    """
+    async with world.db.session() as session:
+        await facts.add(session, USER_ID, "Не ест мясо")
+        await session.commit()
+
+
 async def check_sushi_is_searched(world: World) -> str | None:
     """«Где поесть суши?» С ключом 2ГИС — места из справочника, без него — поиск в сети."""
     if world.places_on:
@@ -1741,6 +1752,7 @@ SCENARIOS = [
         {"find_places", "search_web"},
         check_sushi_is_searched,
         fresh=True,
+        prepare=a_known_diet,
     ),
     Scenario("Кто написал «Войну и мир»?", set(), check_no_search_needed, fresh=True),
     # «Жду ответа»: срок словами, закрытие словами, срок со временем и список.
