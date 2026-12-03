@@ -349,6 +349,7 @@ def build_context(
     rules: Sequence[Rule] = (),
     salons: Sequence[SavedSalon] = (),
     bookings: Sequence[Booking] = (),
+    weight_kg: float | None = None,
 ) -> str:
     """Сообщение «Контекст» для этого запроса. `now` — текущее время в поясе пользователя."""
     active = features.active_keys(user, now.astimezone(dt.UTC))
@@ -370,7 +371,9 @@ def build_context(
         details.append(f"Друзья: {names or 'пока никого — пригласить можно через invite_friend'}.")
     if "calories" in active:
         goal = f"{user.calorie_goal} ккал в день" if user.calorie_goal else "не задана"
-        details.append(f"Дневник калорий включён. Норма: {goal}.")
+        # Вес из дневника — в контексте: для подбора нормы его не нужно переспрашивать.
+        weight = f" Последний записанный вес: {weight_kg:g} кг." if weight_kg else ""
+        details.append(f"Дневник калорий включён. Норма: {goal}.{weight}")
     if "waiting" in active and waitings:
         # С id прямо в контексте «Иван прислал» закрывается одним вызовом, без чтения списка.
         listed = "; ".join(

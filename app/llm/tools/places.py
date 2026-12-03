@@ -51,8 +51,9 @@ class FindPlacesArgs(ToolArgs):
     )
     where: Literal["nearby", "city"] = Field(
         default="city",
-        description="nearby — рядом с пользователем («рядом», «поблизости», «недалеко от "
-        "меня»): нужна его геопозиция, бот сам попросит её кнопкой. city — в его городе.",
+        description="Где искать — выбери всегда. nearby — если в вопросе есть «рядом», "
+        "«поблизости», «недалеко», «около меня», «ближайший», «тут»: поиск вокруг самого "
+        "пользователя, геопозицию бот попросит кнопкой. city — во всём его городе.",
     )
     city: str | None = Field(
         default=None,
@@ -68,6 +69,18 @@ class FindPlacesArgs(ToolArgs):
     open_now: bool | None = Field(
         default=None, description="true — только открытые сейчас: «открыто сейчас», «работает»."
     )
+
+    @classmethod
+    def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Для модели where — обязательный выбор: с необязательным полем она пропускала
+        слово «поблизости» и искала по всему городу.
+
+        Проверка аргументов по-прежнему допускает его отсутствие: тогда поиск идёт по городу.
+        """
+        schema = super().model_json_schema(*args, **kwargs)
+        schema["properties"]["where"].pop("default", None)
+        schema["required"] = [*schema.get("required", []), "where"]
+        return schema
 
 
 @registry.tool(

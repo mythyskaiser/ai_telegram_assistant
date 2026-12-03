@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 from typing import Any
 
 import pytest
@@ -15,7 +16,9 @@ from app.db.models import PendingAction, PlaceSearch, User
 from app.deps import Deps
 from app.dgis import DgisClient, DgisError, Place, meters_between, opening, parse_place
 from app.llm.routing import why_strong
-from app.llm.tools.places import CARD_NOTE
+from app.llm.tools import registry
+from app.llm.tools.places import CARD_NOTE, NOT_CONFIGURED, FindPlacesArgs
+from app.llm.tools.registry import ToolContext
 from app.services import places
 from app.services.users import now_for
 from app.timeutils import get_tz, utcnow
@@ -323,13 +326,19 @@ async def test_other_city_missing_city_and_daily_limit(
         dgis.failures.append((code, "expired"))
         said = (await find(city="Москва"))["error"]
         assert "2ГИС" in said and "search_web с тем же вопросом" in said
+    # В списке — не больше пяти мест, даже если 2ГИС нашёл больше.
+    for number in range(7):
+        dgis.add(f"Кафе №{number}", 55.7510 + number / 1000, 37.6180)
+    many = await find(city="Москва")
+    assert len(many["places"]) == places.SHOWN == 5
+    assert telegram.of("SendMessage")[-1].text.count("<b>") == 1 + places.SHOWN
     # Суточный лимит бережёт ключ: считаются и удачные, и пустые поиски.
-    deps.agent._limits = deps.agent._limits.__class__(places_daily_limit=2)
+    deps.agent._limits = deps.agent._limits.__class__(places_daily_limit=3)
     assert (await find(city="Москва", query="бассейн"))["status"] == "nothing_found"
-    assert "на сегодня поиск мест закончился: доступно 2" in (await find(city="Москва"))["error"]
-    assert len(dgis.requests) == 4
+    assert "на сегодня поиск мест закончился: доступно 3" in (await find(city="Москва"))["error"]
+    assert len(dgis.requests) == 5
     async with deps.db.session() as session:
-        assert await places.used_last_day(session, USER_ID) == 2
+        assert await places.used_last_day(session, USER_ID) == 3
         assert await places.get(session, USER_ID + 1, (await rows(deps, PlaceSearch))[0].id) is None
 
 
@@ -358,9 +367,24 @@ async def test_place_search_exists_only_with_the_key_and_the_feature(
     await tg.text("привет")
     assert "find_places" not in offered()
 
+    # «Рядом или в городе» модель обязана выбрать сама; если всё же пропустит — ищем по городу.
+    schema = next(t for t in llm.requests[0]["tools"] if t["function"]["name"] == "find_places")
+    assert schema["function"]["parameters"]["required"] == ["query", "where"]
+    assert "default" not in schema["function"]["parameters"]["properties"]["where"]
+    assert FindPlacesArgs(query="кафе").where == "city"
+
     feature = features.BY_KEY["places"]
     assert feature.tools == ("find_places",) and not feature.opt_in
-    assert why_strong(["find_places"]) is None  # чтение: старшая модель не нужна
+    # Поиск мест — чтение: вместе с одним действием он не делает просьбу «сложной».
+    assert why_strong(["find_places", "add_todo"]) is None
+    # Инструмент и сам отказывает без ключа — на случай, если его вызовут в обход набора.
+    async with deps.db.session() as session:
+        stored_user = await session.get(User, USER_ID)
+        assert stored_user is not None
+        ctx = ToolContext(session=session, user=stored_user, google=deps.google,
+                          weather=deps.weather, places=DgisClient(deps.http, ""))  # fmt: skip
+        refused = json.loads(await registry.execute("find_places", '{"query": "кафе"}', ctx))
+    assert refused == {"error": NOT_CONFIGURED} and dgis.requests == []
     stored = (await rows(deps, User))[0]
     assert places.fresh_location(stored) is None
     places.set_location(stored, *HERE)

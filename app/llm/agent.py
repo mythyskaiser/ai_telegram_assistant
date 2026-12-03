@@ -45,6 +45,7 @@ from app.services import (
     history,
     leisure,
     news,
+    nutrition,
     rules,
     waiting,
 )
@@ -204,6 +205,14 @@ class Agent:
         self._history_max_messages = history_max_messages
         self._history_max_age = history_max_age
 
+    @staticmethod
+    async def _last_weight(session: AsyncSession, user: User) -> float | None:
+        """Последний записанный вес — только тем, у кого включён дневник калорий."""
+        if not features.is_on(user, "calories"):
+            return None
+        entry = await nutrition.latest_weight(session, user.id)
+        return entry.kg if entry is not None else None
+
     def _allowed_tools(self, user: User) -> set[str]:
         """Инструменты включённых у человека функций — кроме тех, что на этом боте не настроены.
 
@@ -251,6 +260,7 @@ class Agent:
             rules=await rules.list_active(session, user.id),
             salons=await booking.salons(session, user.id),
             bookings=await booking.upcoming(session, user.id),
+            weight_kg=await self._last_weight(session, user),
         )
         past = await history.load(
             session,

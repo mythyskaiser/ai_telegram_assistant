@@ -417,6 +417,10 @@ async def test_weight_is_logged_with_the_change(
     llm.say("На завтра записать нельзя.")
     await tg.text("завтра буду весить 78")
     assert llm.tool_results()[-1] == {"error": "нельзя записать вес на будущий день"}
+    # Записанный вес лежит в контексте: для подбора нормы модель его не переспрашивает.
+    assert "Дневник калорий включён. Норма: не задана. Последний записанный вес: 78 кг." in (
+        llm.context()
+    )
 
     await tg.text("/food")
     assert "⚖️ Вес: 78,0 кг (−1,5 за период)" in telegram.last_text
