@@ -189,6 +189,19 @@ async def test_client_speaks_the_documented_api(
     assert stored["deleted"]
     with pytest.raises(YclientsError, match="нет"):
         await client.cancel(record.record_id, "чужой-хеш")
+    # Настоящий сервис присылает названия с HTML-кодами, время — без ведущего нуля, а город
+    # повторяет в адресе: клиент всё это выравнивает.
+    yclients.add_salon(77, "Barber&#039;s Club", "Москва, ул. Мира, 3")
+    odd = yclients.add_service(77, "Бритьё | head&#039;s shave")
+    barber = yclients.add_master(77, "Лев")
+    yclients.open(77, barber, shop.day, "09:00", "09:30")
+    yclients.short_times = True
+    salon = await client.salon(77)
+    assert (salon.title, salon.place) == ("Barber's Club", "Москва, ул. Мира, 3")
+    assert [s.title for s in await client.services(77)] == ["Бритьё | head's shave"]
+    early = await client.times(77, 0, shop.day, [odd], MOSCOW)
+    assert [s.time for s in early] == ["09:00", "09:30"] and early[0].start == shop.at("09:00")
+    yclients.short_times = False
     # Каждый запрос подписан ключом партнёра и называет версию ответа.
     assert set(yclients.paths()) >= {f"bookform/{FORM}", f"book_services/{SALON}"}
 
@@ -352,6 +365,12 @@ async def test_slots_help_to_choose(
     assert unknown["status"] == "choose_master" and len(unknown["masters"]) == 2
     # «Стрижка» — точное название услуги; «стрижка бороды» находится по словам.
     assert (await slots(service="стрижки бороды"))["service"]["service_id"] == shop.beard
+    # Двуязычное название: «Мужская стрижка | Haircut» — та же услуга, что «мужская стрижка».
+    yclients.services[SALON][0]["title"] = "Мужская стрижка | Haircut"
+    yclients.services[SALON][2]["title"] = "Мужская стрижка + борода | Haircut + Beard"
+    assert (await slots(service="мужская стрижка"))["service"]["service_id"] == shop.cut
+    assert (await slots(service="haircut"))["service"]["service_id"] == shop.cut
+    yclients.services[SALON][2]["title"] = "Детская стрижка"
     # Слово подходит нескольким услугам — модель получает, из чего выбрать.
     yclients.services[SALON][0]["title"] = "Стрижка мужская"
     several = await slots(service="стрижка")
@@ -582,6 +601,34 @@ async def test_salon_rules_and_races_are_respected(
     llm.call(shop.propose()).say("Не вышло.")
     await tg.text("запиши")
     assert "пересекается с другой твоей записью" in llm.tool_results()[-1]["error"]
+    # Салон показывает время «у любого мастера», но записывает только к конкретному:
+    # бот сам находит свободного и называет его в вопросе.
+    yclients.any_master_refused = True
+    llm.call(shop.propose("17:30")).say("Нажми «Записать».")
+    await tg.text("запиши на 17:30")
+    assert llm.tool_results()[-1]["status"] == "awaiting_confirmation"
+    question = telegram.of("SendMessage")[-1]
+    assert "в 17:30; мастер — Анна Петрова." in question.text
+    await tg.click(buttons(question)[0].callback_data)
+    booked = list(yclients.records.values())[-1]
+    assert (booked["master"], booked["time"]) == (shop.anna, "17:30")
+    (anna_visit,) = await rows(deps, Booking)
+    assert (anna_visit.staff_id, anna_visit.staff_name) == (shop.anna, "Анна Петрова")
+    # Если свободного мастера на это время не нашлось, отказ остаётся отказом.
+    yclients.free[SALON][shop.oleg][shop.day.isoformat()].discard("16:00")
+    yclients.free[SALON][shop.anna][shop.day.isoformat()].add("16:00")
+    yclients.fail_next(f"book_times/{SALON}/{shop.oleg}", 500, "Сбой")
+    llm.call(shop.propose("16:00")).say("Не вышло.")
+    await tg.text("запиши на 16")
+    assert "не отвечает" in llm.tool_results()[-1]["error"]
+    yclients.any_master_refused = False
+    yclients.free[SALON][shop.anna][shop.day.isoformat()].discard("16:00")
+    yclients.free[SALON][shop.oleg][shop.day.isoformat()].add("16:00")
+    async with deps.db.session() as session:
+        stored = await session.get(Booking, anna_visit.id)
+        assert stored is not None
+        await session.delete(stored)  # дальше сценарий идёт с чистого листа
+        await session.commit()
     # Салон запретил менять записи онлайн — бот объясняет и даёт телефон.
     await book(tg, telegram, llm, shop, "16:00")
     (item,) = await rows(deps, Booking)
@@ -630,6 +677,19 @@ async def test_salon_rules_and_races_are_respected(
     assert "не разрешает это действие" in telegram.of("EditMessageText")[-1].text
     assert (await rows(deps, Booking))[0].starts_at == shop.at("16:00").astimezone(UTC)
     yclients.salons[SALON]["phone_confirmation"] = False
+    # Салон принимает перенос и отмену онлайн только заранее: позже — по телефону.
+    week = 7 * 24 * 3600
+    yclients.salons[SALON]["allow_change_record_delay_step"] = week
+    yclients.salons[SALON]["allow_delete_record_delay_step"] = week
+    for tool, args, word in (("move_booking", move[1], "переносить"),
+                             ("cancel_booking", {"booking_id": item.id}, "отменять")):  # fmt: skip
+        llm.call((tool, args)).say("Поздно.")
+        await tg.text("попробуй")
+        said = llm.tool_results()[-1]["error"]
+        assert f"разрешает {word} запись онлайн не позже чем за 168 ч до визита" in said
+        assert "+7 495 000-00-00" in said
+    yclients.salons[SALON]["allow_change_record_delay_step"] = 3600
+    yclients.salons[SALON]["allow_delete_record_delay_step"] = 3600
     # Запись уже отменили в самом салоне: у себя бот отмечает то же без ошибки.
     yclients.records[item.record_id]["deleted"] = True
     llm.call(("cancel_booking", {"booking_id": item.id})).say("Нажми кнопку.")
@@ -641,9 +701,17 @@ async def test_salon_rules_and_races_are_respected(
     await book(tg, telegram, llm, shop, "15:00")
     second = (await rows(deps, Booking))[-1]
     yclients.salons[SALON]["allow_delete_record"] = False
-    llm.call(("cancel_booking", {"booking_id": second.id})).say("Нажми кнопку.")
+    llm.call(("cancel_booking", {"booking_id": second.id})).say("Нельзя.")
     await tg.text("отмени и эту")
-    await tg.click(buttons(telegram.of("SendMessage")[-1])[0].callback_data)
+    said = llm.tool_results()[-1]["error"]
+    assert "не разрешает отменять запись онлайн — нужно позвонить: +7 495 000-00-00" in said
+    # Запрет появился, пока человек думал над кнопкой: отказ сервиса тоже объясняется.
+    yclients.salons[SALON]["allow_delete_record"] = True
+    llm.call(("cancel_booking", {"booking_id": second.id})).say("Нажми кнопку.")
+    await tg.text("всё же отмени")
+    question = telegram.of("SendMessage")[-1]
+    yclients.salons[SALON]["allow_delete_record"] = False
+    await tg.click(buttons(question)[0].callback_data)
     assert "не разрешает" in telegram.of("EditMessageText")[-1].text
     assert (await rows(deps, Booking))[-1].status == booking.ACTIVE
     # Сервис записи не отвечает — заготовки нет, ошибка понятна.

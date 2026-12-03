@@ -13,6 +13,7 @@ ISO 8601, то числом секунд. Поэтому разбор здесь
 from __future__ import annotations
 
 import datetime as dt
+import html
 import logging
 import re
 from dataclasses import dataclass
@@ -43,6 +44,14 @@ _BOOKING_ERRORS = {
     438: "салон больше не записывает на эту услугу онлайн",
 }
 WRONG_CODE = 432
+NO_FREE_MASTER = 436
+# Те же отказы, когда сервис присылает их без кода — только словами.
+_SPOKEN_ERRORS = (
+    ("нет доступных для записи сотрудников", 436),
+    ("время уже занято", 433),
+)
+# Скольких мастеров перебрать, когда салон не записывает «к любому свободному».
+MASTERS_TO_TRY = 12
 TIME_TAKEN = (433, 436, 437)
 
 # Ссылка на онлайн-запись: n12345.yclients.com/company/678/… Буква и цифры в начале адреса —
@@ -81,10 +90,15 @@ class Salon:
     email_required: bool = False
     allow_change: bool = True
     allow_delete: bool = True
+    # За сколько секунд до визита салон перестаёт принимать перенос и отмену онлайн.
+    change_delay: int = 0
+    delete_delay: int = 0
 
     @property
     def place(self) -> str:
-        """Город и адрес одной строкой."""
+        """Город и адрес одной строкой; город не повторяется, если он уже есть в адресе."""
+        if self.city and self.city.casefold() in self.address.casefold():
+            return self.address
         return ", ".join(part for part in (self.city, self.address) if part)
 
     def tz(self, fallback: dt.tzinfo) -> dt.tzinfo:
@@ -193,7 +207,16 @@ def _float(value: Any) -> float:
 
 
 def _text(value: Any) -> str:
-    return " ".join(str(value).split()) if isinstance(value, str | int | float) else ""
+    """Строка из ответа сервиса. Названия приходят с HTML-кодами: «head&#039;s shave»."""
+    if not isinstance(value, str | int | float):
+        return ""
+    return " ".join(html.unescape(str(value)).split())
+
+
+def _clock(value: Any) -> str:
+    """Время сеанса в виде «ЧЧ:ММ»: сервис присылает его и как «9:00», и как «09:00»."""
+    found = re.match(r"\s*(\d{1,2}):(\d{2})", str(value))
+    return f"{int(found.group(1)):02d}:{found.group(2)}" if found else ""
 
 
 def _flag(value: Any, default: bool = False) -> bool:
@@ -235,6 +258,8 @@ def _salon(data: dict[str, Any]) -> Salon:
         email_required=_flag(data.get("booking_email_required")),
         allow_change=_flag(data.get("allow_change_record"), True),
         allow_delete=_flag(data.get("allow_delete_record"), True),
+        change_delay=max(0, _int(data.get("allow_change_record_delay_step"))),
+        delete_delay=max(0, _int(data.get("allow_delete_record_delay_step"))),
     )
 
 
@@ -252,6 +277,11 @@ def _error(status: int, body: Any) -> YclientsError:
     codes = [_int(item.get("code")) for item in errors if isinstance(item, dict)]
     for code in codes:
         if code in _BOOKING_ERRORS:
+            return YclientsError(_BOOKING_ERRORS[code], status=status, code=code)
+    # На деле сервис нередко отказывает без кода, одним текстом: узнаём отказ по словам.
+    spoken = _text(meta.get("message")).casefold() if isinstance(meta, dict) else ""
+    for words, code in _SPOKEN_ERRORS:
+        if words in spoken:
             return YclientsError(_BOOKING_ERRORS[code], status=status, code=code)
     if status == 401:
         return YclientsError(
@@ -433,9 +463,9 @@ class YclientsClient:
         data = await self._call("GET", path, params=params)
         slots = []
         for item in data if isinstance(data, list) else []:
-            if not isinstance(item, dict) or not _text(item.get("time")):
+            time = _clock(item.get("time")) if isinstance(item, dict) else ""
+            if not time:
                 continue
-            time = _text(item["time"])[:5]
             raw = item.get("datetime")
             slots.append(
                 Slot(
@@ -446,6 +476,22 @@ class YclientsClient:
                 )
             )
         return sorted(slots, key=lambda slot: slot.start)
+
+    async def free_master(
+        self, company_id: int, service_ids: list[int], wanted: Slot, tz: dt.tzinfo
+    ) -> tuple[Master, Slot] | None:
+        """Мастер, свободный в это время. Нужен, когда салон не записывает «к любому».
+
+        Свободное время «у любого мастера» такие салоны показывают, а саму запись принимают
+        только к конкретному — поэтому бот сам находит того, кто свободен.
+        """
+        day = wanted.start.astimezone(tz).date()
+        masters = [m for m in await self.masters(company_id, service_ids) if m.bookable]
+        for master in masters[:MASTERS_TO_TRY]:
+            for slot in await self.times(company_id, master.id, day, service_ids, tz):
+                if slot.start == wanted.start:
+                    return master, slot
+        return None
 
     # --- запись ---
 

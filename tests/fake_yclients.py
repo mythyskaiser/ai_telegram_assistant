@@ -45,6 +45,11 @@ class FakeYclients:
         self.failures: dict[str, list[httpx.Response]] = {}
         # Карточку филиала сервис отдаёт только из общего списка (как при закрытом доступе).
         self.card_closed = False
+        # Как у части настоящих салонов: время «у любого мастера» показывается, но запись
+        # к нему не принимается — отказ приходит без кода, одним текстом.
+        self.any_master_refused = False
+        # Время сеансов без ведущего нуля: «9:00» вместо «09:00».
+        self.short_times = False
         self.down = False
         self._ids = itertools.count(1000)
 
@@ -214,8 +219,9 @@ class FakeYclients:
             return _ok(
                 [
                     {
-                        "time": time,
+                        "time": time.lstrip("0") if self.short_times else time,
                         "seance_length": length,
+                        "sum_length": length,
                         "datetime": f"{day}T{time}:00{self.offset}",
                     }
                     for time in self._times(company_id, staff_id, day)
@@ -246,6 +252,8 @@ class FakeYclients:
             return _fail(422, "Нет записи на указанную услуги/акции", 438)
         day, time = self._split(appointment["datetime"])
         staff_id = int(appointment["staff_id"])
+        if not staff_id and self.any_master_refused:
+            return _fail(422, "Нет доступных для записи сотрудников")
         if self._master_for(company_id, staff_id, day, time) is None:
             if not staff_id:
                 return _fail(422, "Нет доступных для записи сотрудников", 436)

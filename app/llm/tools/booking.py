@@ -8,11 +8,12 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 from typing import Any
 
 from pydantic import Field
 
-from app.db.models import SavedSalon
+from app.db.models import Booking, SavedSalon
 from app.errors import AssistantError
 from app.llm.tools.base import registry
 from app.llm.tools.registry import Confirmation, ToolArgs, ToolContext, plain_if
@@ -22,11 +23,13 @@ from app.services.lists import matches_title, normalize
 from app.timeutils import parse_hhmm, tz_offset
 from app.yclients import (
     ANY_MASTER,
+    NO_FREE_MASTER,
     Master,
     Salon,
     Service,
     Slot,
     YclientsClient,
+    YclientsError,
     mask_phone,
     parse_link,
 )
@@ -161,6 +164,12 @@ class SlotsArgs(ToolArgs):
     )
 
 
+def _names(title: str) -> set[str]:
+    """Название услуги и его части: салоны пишут «Мужская стрижка | Haircut»."""
+    parts = [title, *re.split(r"\s*[|/]\s*", title)]
+    return {normalize(part) for part in parts if part.strip()}
+
+
 def _pick_service(services: list[Service], args: SlotsArgs) -> Service | dict[str, Any]:
     """Услуга, о которой говорит человек, либо ответ модели: из чего выбирать."""
     if args.service_id is not None:
@@ -171,7 +180,7 @@ def _pick_service(services: list[Service], args: SlotsArgs) -> Service | dict[st
     wanted = normalize(args.service or "")
     if not wanted:
         raise AssistantError("укажи услугу: service или service_id")
-    exact = [s for s in services if normalize(s.title) == wanted]
+    exact = [s for s in services if wanted in _names(s.title)]
     found = exact or [s for s in services if matches_title(wanted, normalize(s.title))]
     if len(found) == 1:
         return found[0]
@@ -344,7 +353,19 @@ async def propose_booking(ctx: ToolContext, args: ProposeBookingArgs) -> dict[st
         client, args.salon_id, staff_id, args.date, args.time, [service.id], tz,
         ctx.now.astimezone(tz),
     )  # fmt: skip
-    await client.check(args.salon_id, [service.id], staff_id, slot.raw)
+    try:
+        await client.check(args.salon_id, [service.id], staff_id, slot.raw)
+    except YclientsError as exc:
+        if staff_id != ANY_MASTER or exc.code != NO_FREE_MASTER:
+            raise
+        # Салон показывает время «у любого мастера», но записывает только к конкретному:
+        # находим того, кто в это время свободен.
+        found = await client.free_master(args.salon_id, [service.id], slot, tz)
+        if found is None:
+            raise
+        master, slot = found
+        await client.check(args.salon_id, [service.id], master.id, slot.raw)
+        staff_id, staff_name = master.id, master.name
     name = booking.client_name(user)
     if not name:
         raise AssistantError(
@@ -422,6 +443,24 @@ def confirmation_text(draft: dict[str, Any], name: str, phone: str, other_tz: bo
     return text
 
 
+def _must_allow(salon: Salon, item: Booking, ctx: ToolContext, *, change: bool) -> None:
+    """Салон сам решает, можно ли переносить и отменять запись онлайн и до какого срока."""
+    allowed = salon.allow_change if change else salon.allow_delete
+    delay = salon.change_delay if change else salon.delete_delay
+    what = "переносить" if change else "отменять"
+    phone = f": {salon.phone}" if salon.phone else ""
+    if not allowed:
+        raise AssistantError(
+            f"этот салон не разрешает {what} запись онлайн — нужно позвонить{phone}"
+        )
+    left = (item.starts_at - ctx.now.astimezone(dt.UTC)).total_seconds()
+    if delay and left < delay:
+        raise AssistantError(
+            f"этот салон разрешает {what} запись онлайн не позже чем за "
+            f"{booking.length_text(delay)} до визита — нужно позвонить{phone}"
+        )
+
+
 class MoveBookingArgs(ToolArgs):
     booking_id: int = Field(description="id записи из раздела «Контекст».")
     date: dt.date = Field(description="Новый день, ГГГГ-ММ-ДД.")
@@ -440,11 +479,7 @@ async def move_booking(ctx: ToolContext, args: MoveBookingArgs) -> dict[str, Any
     if item is None:
         raise AssistantError("действующей записи с таким id нет — сверься с разделом «Контекст»")
     salon = await client.salon(item.company_id)
-    if not salon.allow_change:
-        phone = f": {salon.phone}" if salon.phone else ""
-        raise AssistantError(
-            f"этот салон не разрешает переносить запись онлайн — нужно позвонить{phone}"
-        )
+    _must_allow(salon, item, ctx, change=True)
     tz = salon.tz(ctx.tz)
     slot = await _slot(
         client, item.company_id, item.staff_id, args.date, args.time, list(item.service_ids), tz,
@@ -483,10 +518,11 @@ class CancelBookingArgs(ToolArgs):
     запись отменяется только после нажатия.""",
 )
 async def cancel_booking(ctx: ToolContext, args: CancelBookingArgs) -> dict[str, Any]:
-    _client(ctx)
+    client = _client(ctx)
     item = await booking.get_active(ctx.session, ctx.user.id, args.booking_id)
     if item is None:
         raise AssistantError("действующей записи с таким id нет — сверься с разделом «Контекст»")
+    _must_allow(await client.salon(item.company_id), item, ctx, change=False)
     tz = Salon(id=item.company_id, title=item.salon_title, timezone=item.timezone).tz(ctx.tz)
     action = await actions.create(ctx.session, ctx.user.id, booking.CANCEL, {"booking_id": item.id})
     what = booking.visit_text(

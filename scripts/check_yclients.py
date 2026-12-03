@@ -21,7 +21,14 @@ from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.services.lists import matches_title, normalize
-from app.yclients import ANY_MASTER, API_URL, YclientsClient, YclientsError, parse_link
+from app.yclients import (
+    ANY_MASTER,
+    API_URL,
+    NO_FREE_MASTER,
+    YclientsClient,
+    YclientsError,
+    parse_link,
+)
 
 
 class Settings(BaseSettings):
@@ -81,10 +88,23 @@ async def run(target: str, wanted: str) -> int:
             slots = await client.times(company_id, ANY_MASTER, ahead[0], [service.id], tz)
             print(f"✓ Свободно {ahead[0]:%d.%m}: {', '.join(s.time for s in slots[:10]) or 'нет'}")
             if slots:
-                await client.check(company_id, [service.id], ANY_MASTER, slots[-1].raw)
+                slot = slots[-1]
+                try:
+                    await client.check(company_id, [service.id], ANY_MASTER, slot.raw)
+                    whom = "к любому свободному мастеру"
+                except YclientsError as exc:
+                    if exc.code != NO_FREE_MASTER:
+                        raise
+                    # Салон не записывает «к любому»: бот сам находит свободного мастера.
+                    found = await client.free_master(company_id, [service.id], slot, tz)
+                    if found is None:
+                        raise
+                    master, slot = found
+                    await client.check(company_id, [service.id], master.id, slot.raw)
+                    whom = f"к мастеру {master.name} (к «любому» этот салон не записывает)"
                 print(
-                    f"✓ Сервис подтверждает: на {slots[-1].time} можно записаться (запись не "
-                    "создавалась)."
+                    f"✓ Сервис подтверждает: на {slot.time} можно записаться {whom}. Запись не "
+                    "создавалась."
                 )
         except YclientsError as exc:
             print(f"✗ YCLIENTS ответил отказом (код ответа {exc.status}): {exc}")
