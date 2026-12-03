@@ -25,6 +25,7 @@ from app.stt.transcriber import Transcriber
 from app.telegraph import Telegraph
 from app.timeutils import get_tz, utcnow
 from app.weather import WeatherService
+from app.yclients import YclientsClient
 
 
 @dataclass
@@ -42,6 +43,8 @@ class Deps:
     channels: ChannelReader | None = None
     digest: DigestBuilder | None = None
     telegraph: Telegraph | None = None
+    # Онлайн-запись в салоны через YCLIENTS; без ключа партнёра клиент «не настроен».
+    salons: YclientsClient | None = None
     # Сверка новых писем с правилами «когда придёт письмо о…»; None — правила о письмах молчат.
     matcher: MailMatcher | None = None
     # Сообщения разработчикам о сбоях; None — некому сообщать (тесты, нет разработчиков).

@@ -78,6 +78,12 @@ class Settings(BaseSettings):
     # telegra.ph, ни его зеркало graph.org. Пусто — без прокси.
     telegraph_proxy: str = ""
 
+    # --- Запись в салоны через YCLIENTS. Без ключа партнёра функция не работает. ---
+    # Ключ партнёра выдаётся бесплатно после регистрации разработчика в маркетплейсе
+    # интеграций YCLIENTS: https://yclients.ru/appstore/developers → «Настройки аккаунта».
+    yclients_partner_token: SecretStr = SecretStr("")
+    yclients_api_url: str = "https://api.yclients.ru"
+
     # --- Google (календари и Gmail). Без client_id интеграция выключена. ---
     google_client_id: str = ""
     google_client_secret: SecretStr = SecretStr("")

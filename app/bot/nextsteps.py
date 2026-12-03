@@ -178,6 +178,8 @@ async def suggest(deps: Deps, session: AsyncSession, user: User, reply: AgentRep
             ]
     if names & {"create_rule", "delete_rule"}:
         steps.append(_screen("rules", "⚡ Правила"))
+    if names & {"find_salon", "move_booking", "cancel_booking"}:
+        steps.append(_screen("bookings", "💈 Мои записи"))
     if any(call.name == "add_news_channels" and call.result.get("added") for call in calls):
         steps.append(Step("digest_now", "📰 Сводка сейчас", NewsCb(action="digest").pack()))
     if "create_web_subscription" in names:

@@ -62,7 +62,16 @@ async def drop_kind(session: AsyncSession, user_id: int, kind: str) -> None:
 
 
 # Действия, которые подтверждаются кнопками «да / нет».
-CONFIRMABLE = ("delete_event", "day_plan", "web_search", "freeze", "meeting_proposal")
+CONFIRMABLE = (
+    "delete_event",
+    "day_plan",
+    "web_search",
+    "freeze",
+    "meeting_proposal",
+    "booking",
+    "booking_move",
+    "booking_cancel",
+)
 
 
 async def awaiting_reply(session: AsyncSession, user_id: int) -> PendingAction | None:

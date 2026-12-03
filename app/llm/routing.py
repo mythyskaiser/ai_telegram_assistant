@@ -43,6 +43,8 @@ READ_TOOLS: frozenset[str] = frozenset(
         "list_waiting",
         "list_leisure",
         "list_rules",
+        "find_salon",
+        "find_booking_slots",
     }
 )
 
@@ -59,6 +61,10 @@ CAREFUL_TOOLS: frozenset[str] = frozenset(
         "forget_conversation",
         # Правило работает без присмотра: условие и действия должны быть поняты точно.
         "create_rule",
+        # Запись в салон занимает время мастера: салон, услуга и час должны быть поняты точно.
+        "propose_booking",
+        "move_booking",
+        "cancel_booking",
     }
 )
 

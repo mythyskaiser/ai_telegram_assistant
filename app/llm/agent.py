@@ -36,10 +36,21 @@ from app.llm.tools.registry import (
     ToolRegistry,
 )
 from app.llm.usage import Step, ToolTrace, read_usage, readable_json, shorten
-from app.services import contacts, facts, friends, history, leisure, news, rules, waiting
+from app.services import (
+    booking,
+    contacts,
+    facts,
+    friends,
+    history,
+    leisure,
+    news,
+    rules,
+    waiting,
+)
 from app.services.users import now_for
 from app.timeutils import utcnow
 from app.weather import WeatherService
+from app.yclients import YclientsClient
 
 log = logging.getLogger(__name__)
 
@@ -86,6 +97,8 @@ class AgentReply:
     news_digest: bool = False
     # Вопросы, по которым нужно сразу поискать в интернете и прислать найденное.
     web_queries: list[str] = field(default_factory=list)
+    # Для записи в салон не хватает телефона: нужно показать кнопку «Поделиться номером».
+    contact_request: bool = False
     tools_used: list[str] = field(default_factory=list)
     # Что именно сделали инструменты — с аргументами и результатами.
     calls: list[ToolCall] = field(default_factory=list)
@@ -148,6 +161,7 @@ class Agent:
         google: GoogleGateway,
         weather: WeatherService,
         channels: ChannelReader | None = None,
+        salons: YclientsClient | None = None,
         limits: ToolLimits | None = None,
         max_tool_rounds: int = 6,
         request_timeout: float = 45.0,
@@ -173,6 +187,7 @@ class Agent:
         self._google = google
         self._weather = weather
         self._channels = channels
+        self._salons = salons
         self._limits = limits or ToolLimits()
         self._max_tool_rounds = max_tool_rounds
         self._request_timeout = request_timeout
@@ -196,6 +211,7 @@ class Agent:
             google=self._google,
             weather=self._weather,
             channels=self._channels,
+            salons=self._salons,
             limits=self._limits,
         )
         account = await self._google.account(session, user.id)
@@ -211,6 +227,8 @@ class Agent:
             waitings=await waiting.list_open(session, user.id),
             leisure_items=await leisure.list_open(session, user.id),
             rules=await rules.list_active(session, user.id),
+            salons=await booking.salons(session, user.id),
+            bookings=await booking.upcoming(session, user.id),
         )
         past = await history.load(
             session,
@@ -374,6 +392,7 @@ class Agent:
             feedback_ids=ctx.feedback_ids,
             news_digest=ctx.news_digest,
             web_queries=ctx.web_queries,
+            contact_request=ctx.contact_request,
             tools_used=tools_used,
             calls=done,
             steps=steps,

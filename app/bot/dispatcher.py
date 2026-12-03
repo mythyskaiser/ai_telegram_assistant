@@ -11,6 +11,7 @@ from aiogram.types import BotCommand, ErrorEvent
 from app.bot.handlers import (
     agenda,
     alarms,
+    booking,
     broadcast,
     chat,
     confirm,
@@ -59,6 +60,7 @@ COMMANDS = [
     BotCommand(command="waiting", description="Чего и от кого я жду"),
     BotCommand(command="freetime", description="Чем заняться в свободное время"),
     BotCommand(command="rules", description="Правила: когда случится X — сделай Y"),
+    BotCommand(command="bookings", description="Записи в салоны"),
     BotCommand(command="contacts", description="Важные отправители почты"),
     BotCommand(command="news", description="Новости из каналов"),
     BotCommand(command="subs", description="Сводки из интернета"),
@@ -94,6 +96,7 @@ _private.include_routers(
     waiting.router,
     leisure.router,
     rules.router,
+    booking.router,
     nag.router,
     google.router,
     settings.router,

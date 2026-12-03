@@ -51,9 +51,11 @@ from app.llm.websearch import WebSearch
 from app.telegraph import Telegraph
 from app.timeutils import utcnow
 from app.weather import WeatherService
+from app.yclients import YclientsClient
 from tests.fake_google import FakeGoogle
 from tests.fake_telegram_web import FakeChannels, FakeTelegraph
 from tests.fake_weather import FakeWeather, fake_internet
+from tests.fake_yclients import FakeYclients
 
 # Функции и инструменты нового пользователя: всё, кроме функций «по желанию» (калории).
 DEFAULT_FEATURES = {feature.key for feature in features.FEATURES if not feature.opt_in}
@@ -220,6 +222,14 @@ class UpdateFactory:
         if caption:
             extra["caption"] = caption
         await self._feed({"message": self._message(USER_ID, **extra)})
+
+    async def contact(self, phone: str, *, owner: int | None = USER_ID) -> None:
+        """Сообщение «Поделиться номером». `owner` — чей это номер: свой Telegram подписывает
+        id отправителя, чужой контакт из записной книжки приходит без него или с другим."""
+        contact: dict[str, Any] = {"phone_number": phone, "first_name": "Иван"}
+        if owner is not None:
+            contact["user_id"] = owner
+        await self._feed({"message": self._message(USER_ID, contact=contact)})
 
     async def voice(self, duration: int = 3, user_id: int = USER_ID) -> None:
         voice = {"file_id": "f1", "file_unique_id": "u1", "duration": duration, "file_size": 1000}
@@ -484,6 +494,12 @@ def match_llm() -> FakeMatchLLM:
 
 
 @pytest.fixture
+def yclients() -> FakeYclients:
+    """Подставной сервис записи в салоны."""
+    return FakeYclients()
+
+
+@pytest.fixture
 async def deps(
     settings: Settings,
     telegram: FakeTelegram,
@@ -495,6 +511,7 @@ async def deps(
     telegraph: FakeTelegraph,
     digest_llm: FakeDigestLLM,
     match_llm: FakeMatchLLM,
+    yclients: FakeYclients,
 ) -> AsyncIterator[Deps]:
     """Зависимости приложения с подменёнными внешними сервисами.
 
@@ -504,7 +521,7 @@ async def deps(
     global _SHARED_DEPS, _DISPATCHER
     db = Database(settings.database_url)
     await db.create_schema()
-    http = httpx.AsyncClient(transport=fake_internet(google, weather, site, telegraph))
+    http = httpx.AsyncClient(transport=fake_internet(google, weather, site, telegraph, yclients))
     oauth = GoogleOAuth(
         client_id=settings.google_client_id,
         client_secret=settings.google_client_secret.get_secret_value(),
@@ -520,6 +537,7 @@ async def deps(
     )
     weather_service = WeatherService(http)
     reader = ChannelReader(http, page_delay=0)
+    salons = YclientsClient(http, yclients.token)
     agent = Agent(  # type: ignore[arg-type]
         llm,
         model="test-model",
@@ -527,6 +545,7 @@ async def deps(
         google=gateway,
         weather=weather_service,
         channels=reader,
+        salons=salons,
         limits=ToolLimits(
             web_search_enabled=settings.web_search_enabled,
             web_search_daily_limit=settings.web_search_daily_limit,
@@ -541,6 +560,7 @@ async def deps(
         agent=agent, bot_username="test_bot",
         web=WebSearch(search, model="perplexity/sonar"),  # type: ignore[arg-type]
         channels=reader,
+        salons=salons,
         digest=DigestBuilder(digest_llm, model="news-model"),  # type: ignore[arg-type]
         matcher=MailMatcher(match_llm, model="match-model"),  # type: ignore[arg-type]
         telegraph=Telegraph(http),

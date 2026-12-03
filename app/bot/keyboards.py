@@ -159,6 +159,13 @@ class WaitCb(CallbackData, prefix="wt"):
     screen: bool = False  # нажато на экране со списком: его нужно обновить на месте
 
 
+class BookingCb(CallbackData, prefix="bk"):
+    """Кнопка на экране записей в салоны."""
+
+    action: str  # cancel — спросить, отменить ли запись
+    booking_id: int
+
+
 class RuleCb(CallbackData, prefix="rl"):
     """Кнопка под сообщением о правиле или на экране со списком правил."""
 

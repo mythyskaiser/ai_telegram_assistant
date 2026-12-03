@@ -36,6 +36,7 @@ from app.stt.transcriber import Transcriber, build_transcriber
 from app.telegraph import Telegraph
 from app.weather import WeatherService
 from app.web.oauth_server import start_web_server
+from app.yclients import YclientsClient
 
 log = logging.getLogger("app")
 
@@ -55,6 +56,9 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
     google = GoogleGateway(oauth, http)
     weather = WeatherService(http)
     channels = ChannelReader(http) if settings.news_enabled else None
+    salons = YclientsClient(
+        http, settings.yclients_partner_token.get_secret_value(), settings.yclients_api_url
+    )
     client = create_llm_client(
         base_url=settings.llm_base_url,
         api_key=settings.llm_api_key.get_secret_value(),
@@ -72,6 +76,7 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         google=google,
         weather=weather,
         channels=channels,
+        salons=salons,
         limits=ToolLimits(
             web_search_enabled=settings.web_search_enabled,
             web_search_daily_limit=settings.web_search_daily_limit,
@@ -98,6 +103,7 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
         if settings.web_search_enabled
         else None,
         channels=channels,
+        salons=salons,
         matcher=MailMatcher(client, model=settings.llm_model, service_tier=tier),
         digest=DigestBuilder(
             client, model=settings.news_model, timeout=settings.news_timeout, service_tier=tier

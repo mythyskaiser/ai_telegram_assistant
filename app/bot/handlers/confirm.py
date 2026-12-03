@@ -13,6 +13,7 @@ from aiogram.utils.chat_action import ChatActionSender
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import features
+from app.bot import booking as booking_view
 from app.bot import freeze
 from app.bot import friends as friends_view
 from app.bot.formatting import esc
@@ -22,7 +23,7 @@ from app.bot.sending import drop_keyboard, edit_or_ignore, menu_state, refresh_m
 from app.db.models import PendingAction, User
 from app.deps import Deps
 from app.errors import AssistantError
-from app.services import actions, freezing, friends, history, web
+from app.services import actions, booking, freezing, friends, history, web
 
 router = Router(name="confirm")
 
@@ -250,4 +251,7 @@ _HANDLERS: dict[str, Callable[..., Awaitable[tuple[str, str]]]] = {
     "web_search": _web_search,
     "freeze": _freeze,
     "meeting_proposal": _send_proposal,
+    booking.CONFIRM: booking_view.confirm,
+    booking.MOVE: booking_view.move,
+    booking.CANCEL: booking_view.cancel,
 }

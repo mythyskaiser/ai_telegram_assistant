@@ -151,6 +151,21 @@ FEATURES: tuple[Feature, ...] = (
         opt_in=True,
     ),
     Feature(
+        "booking",
+        "Запись в салоны",
+        "💈",
+        (
+            "find_salon",
+            "find_booking_slots",
+            "propose_booking",
+            "move_booking",
+            "cancel_booking",
+            "set_booking_contact",
+        ),
+        commands=("bookings",),
+        opt_in=True,
+    ),
+    Feature(
         "calories",
         "Калории и вес",
         "🍽",

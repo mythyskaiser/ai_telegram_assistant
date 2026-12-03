@@ -100,6 +100,12 @@ class User(Base):
     family_calendar_id: Mapped[str | None] = mapped_column(String(255))
     family_calendar_name: Mapped[str | None] = mapped_column(String(255))
 
+    # Запись в салоны: телефон цифрами («79161502239»), имя и почта, которые бот передаёт
+    # салону. Имя по умолчанию берётся из Telegram, почта — только если человек её назвал.
+    phone: Mapped[str | None] = mapped_column(String(20))
+    booking_name: Mapped[str | None] = mapped_column(String(128))
+    booking_email: Mapped[str | None] = mapped_column(String(255))
+
     created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
 
     @property
@@ -326,6 +332,57 @@ class Waiting(Base):
     sent_after: Mapped[bool] = mapped_column(default=False, server_default="0")
     created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
     closed_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
+
+
+class SavedSalon(Base):
+    """Салон в YCLIENTS, который человек однажды назвал: дальше его можно звать по имени."""
+
+    __tablename__ = "saved_salons"
+    __table_args__ = (UniqueConstraint("user_id", "company_id", name="uq_saved_salon"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    company_id: Mapped[int] = mapped_column()  # номер филиала в YCLIENTS
+    title: Mapped[str] = mapped_column(String(255))
+    address: Mapped[str] = mapped_column(String(500), default="")
+    phone: Mapped[str] = mapped_column(String(64), default="")
+    timezone: Mapped[str] = mapped_column(String(64), default="")
+    last_used_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
+class Booking(Base):
+    """Запись в салон, которую бот создал от имени человека."""
+
+    __tablename__ = "bookings"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey(USER_FK, ondelete="CASCADE"), index=True
+    )
+    company_id: Mapped[int] = mapped_column()
+    salon_title: Mapped[str] = mapped_column(String(255))
+    salon_address: Mapped[str] = mapped_column(String(500), default="")
+    salon_phone: Mapped[str] = mapped_column(String(64), default="")
+    timezone: Mapped[str] = mapped_column(String(64), default="")
+    # Номер записи в YCLIENTS и её секретный хеш: по ним запись переносят и отменяют.
+    record_id: Mapped[int] = mapped_column()
+    record_hash: Mapped[str] = mapped_column(String(64), default="")
+    service_ids: Mapped[list[int]] = mapped_column(JSON)
+    service_title: Mapped[str] = mapped_column(String(300))
+    # 0 — «любой свободный мастер».
+    staff_id: Mapped[int] = mapped_column(default=0)
+    staff_name: Mapped[str] = mapped_column(String(128), default="")
+    starts_at: Mapped[dt.datetime] = mapped_column(UTCDateTime)
+    seconds: Mapped[int] = mapped_column(default=3600)
+    status: Mapped[str] = mapped_column(String(16), default="active", server_default="active")
+    # Событие календаря или будильник, которые бот завёл вместе с записью.
+    calendar: Mapped[str | None] = mapped_column(String(16))
+    event_id: Mapped[str | None] = mapped_column(String(255))
+    reminder_id: Mapped[int | None] = mapped_column()
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow)
+    cancelled_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime)
 
 
 class Rule(Base):

@@ -13,11 +13,13 @@ from aiogram.types import Message
 from aiogram.utils.chat_action import ChatActionSender
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.bot import booking as booking_view
 from app.bot import nextsteps
 from app.bot.formatting import esc
 from app.bot.handlers.confirm import confirm_by_words
 from app.bot.handlers.feedback import forward_feedback
 from app.bot.handlers.nag import answer_by_words
+from app.bot.keyboards import main_menu
 from app.bot.news import run_digest
 from app.bot.screens import send_screen
 from app.bot.search import answer_from_web
@@ -63,6 +65,9 @@ async def process_text(
         # Короткое «да» или «нет» сразу после вопроса с кнопками — это ответ на него.
         if not attachments and await confirm_by_words(message, text, deps, session, user):
             return
+        # Код из SMS, которого ждёт запись в салон, — завершает её.
+        if not attachments and await booking_view.code_by_words(message, text, deps, session, user):
+            return
         # «Сделал» или «ещё нет» сразу после настойчивого напоминания — ответ на него.
         if not attachments and await answer_by_words(message, text, session, user):
             return
@@ -103,6 +108,12 @@ async def process_text(
     if reply.news_digest:
         # Сводка готовится около минуты — в фоне, чтобы бот оставался доступен.
         deps.spawn(run_digest(deps, user.id, "request"))
+    if "set_booking_contact" in reply.tools_used and not reply.contact_request:
+        # Номер назван словами: кнопка «Поделиться номером» больше не нужна — возвращаем меню.
+        await message.answer(booking_view.MENU_BACK, reply_markup=main_menu(user))
+    if reply.contact_request:
+        # Для записи в салон нужен телефон: его передаёт сам Telegram по кнопке.
+        await message.answer(booking_view.ASK_PHONE, reply_markup=booking_view.contact_keyboard())
     for question in reply.web_queries:
         # Из вопроса было ясно, что нужен интернет: ассистент сказал, что ищет, — ищем.
         await answer_from_web(message, deps, session, user, question)

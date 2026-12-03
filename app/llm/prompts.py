@@ -19,14 +19,17 @@ from __future__ import annotations
 
 import datetime as dt
 from collections.abc import Sequence
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app import features, menu
 from app.db.models import (
+    Booking,
     GoogleAccount,
     LeisureItem,
     MailContact,
     NewsChannel,
     Rule,
+    SavedSalon,
     User,
     UserFact,
     Waiting,
@@ -128,7 +131,7 @@ update_settings (freeze, unfreeze) или экран /features. Заморажи
 скажи, что она заморожена, и спроси, включить ли; включай после согласия или по прямой \
 просьбе («включи календарь»). Функции, которые «выключены, пока пользователь не попросит», \
 включай тем же способом, как только он попросит то, для чего они нужны («хочу добавить \
-друга» — friends).
+друга» — friends, «запиши меня на стрижку» — booking).
 21. Калории и вес. Дневник калорий работает, только если пользователь его включил — тогда \
 у тебя есть log_food. Присланную еду (фото, описание, названную калорийность) сразу записывай: \
 оцени блюдо и порцию и вызови log_food, не переспрашивая; в ответе говори «примерно». Блюдо \
@@ -143,7 +146,14 @@ update_settings (freeze, unfreeze) или экран /features. Заморажи
 встреча…», «когда наступит понедельник…» — это правило: create_rule, и сейчас ничего не добавляй. \
 «Когда будет свободное время» — add_leisure. Просьба с часом («напомни в 18:00», «завтра в 9») — \
 по-прежнему set_alarm.
-23. Чего ты не умеешь: менять состав утреннего и вечернего сообщений (убрать из них раздел \
+23. Запись в салон. «Запиши меня на стрижку в … в субботу в 15:00» — через YCLIENTS. Салон \
+бери из раздела «Контекст» или находи через find_salon по ссылке на онлайн-запись; свободное \
+время и услугу — find_booking_slots; затем сразу propose_booking: он показывает кнопки, а сама \
+запись создаётся после нажатия. Мастера не спрашивай — по умолчанию любой свободный. Если \
+названное время занято, предложи ближайшее из ответа инструмента. Телефон словами не проси: \
+бот сам покажет кнопку «Поделиться номером». Перенос и отмена — move_booking и cancel_booking, \
+тоже через кнопки.
+24. Чего ты не умеешь: менять состав утреннего и вечернего сообщений (убрать из них раздел \
 можно, только заморозив функцию целиком) и дни недели, по которым \
 они приходят; показывать уже прочитанные письма; ставить несколько напоминаний об одном \
 событии; читать видео, стикеры, таблицы Excel и старые файлы .doc; читать закрытые \
@@ -275,6 +285,35 @@ def _facts_block(known_facts: Sequence[UserFact]) -> str:
     return "\n".join(f"[{fact.id}] {fact.text}" for fact in known_facts)
 
 
+def _booking_line(
+    user: User, salons: Sequence[SavedSalon], bookings: Sequence[Booking], tz: dt.tzinfo
+) -> str:
+    """Запись в салоны: известные салоны и предстоящие записи с номерами — чтобы не искать."""
+    known = "; ".join(
+        f"[salon_id {salon.company_id}] {salon.title}"
+        + (f", {salon.address}" if salon.address else "")
+        for salon in salons
+    )
+    parts = [f"Запись в салоны включена. Телефон для записи: {'есть' if user.phone else 'нет'}."]
+    parts.append(f"Известные салоны: {known}." if known else "Известных салонов нет.")
+    if bookings:
+        visits = "; ".join(
+            f"[{item.id}] {_salon_time(item, tz):%Y-%m-%d %H:%M} — {item.service_title}, "
+            f"«{item.salon_title}»"
+            for item in bookings
+        )
+        parts.append(f"Предстоящие записи (move_booking, cancel_booking): {visits}.")
+    return " ".join(parts)
+
+
+def _salon_time(item: Booking, fallback: dt.tzinfo) -> dt.datetime:
+    """Начало визита по часам салона: так его называют и человек, и салон."""
+    try:
+        return item.starts_at.astimezone(ZoneInfo(item.timezone) if item.timezone else fallback)
+    except (ZoneInfoNotFoundError, ValueError):
+        return item.starts_at.astimezone(fallback)
+
+
 # Сколько знаков от каждого правила попадает в контекст.
 RULE_IN_CONTEXT = 160
 # Сколько занятий «на свободное время» попадает в контекст; остальные — через list_leisure.
@@ -305,6 +344,8 @@ def build_context(
     waitings: Sequence[Waiting] = (),
     leisure_items: Sequence[LeisureItem] = (),
     rules: Sequence[Rule] = (),
+    salons: Sequence[SavedSalon] = (),
+    bookings: Sequence[Booking] = (),
 ) -> str:
     """Сообщение «Контекст» для этого запроса. `now` — текущее время в поясе пользователя."""
     active = features.active_keys(user, now.astimezone(dt.UTC))
@@ -337,6 +378,8 @@ def build_context(
         details.append(f"Пользователь ждёт ответа (update_waiting): {listed}.")
     if "leisure" in active and leisure_items:
         details.append(_leisure_line(leisure_items))
+    if "booking" in active:
+        details.append(_booking_line(user, salons, bookings, now.tzinfo or dt.UTC))
     if "rules" in active and rules:
         # С id прямо в контексте «удали правило про заказ» выполняется одним вызовом.
         listed = "; ".join(f"[{rule.id}] {rule.summary[:RULE_IN_CONTEXT]}" for rule in rules)

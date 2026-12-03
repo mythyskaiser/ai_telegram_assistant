@@ -34,6 +34,7 @@ from . import (  # noqa: F401  isort: skip
     feedback,
     nutrition,
     friends,
+    booking,
 )
 
 __all__ = ["Confirmation", "ToolContext", "ToolRegistry", "registry"]

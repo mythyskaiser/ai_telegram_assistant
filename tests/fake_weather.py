@@ -14,6 +14,8 @@ import httpx
 
 from tests.fake_google import FakeGoogle
 from tests.fake_telegram_web import FakeChannels, FakeTelegraph
+from tests.fake_yclients import HOST as YCLIENTS_HOST
+from tests.fake_yclients import FakeYclients
 
 PLACES: dict[str, dict[str, Any]] = {
     "токио": {"name": "Токио", "latitude": 35.6895, "longitude": 139.69171,
@@ -81,6 +83,7 @@ def fake_internet(
     weather: FakeWeather,
     channels: FakeChannels | None = None,
     telegraph: FakeTelegraph | None = None,
+    yclients: FakeYclients | None = None,
 ) -> httpx.MockTransport:
     """Транспорт, который раздаёт запросы подставным Google, погоде, каналам и Telegraph."""
 
@@ -92,6 +95,8 @@ def fake_internet(
             return channels.handle(request)
         if host in ("api.telegra.ph", "api.graph.org") and telegraph is not None:
             return telegraph.handle(request)
+        if host == YCLIENTS_HOST and yclients is not None:
+            return yclients.handle(request)
         return google._handle(request)
 
     return httpx.MockTransport(route)

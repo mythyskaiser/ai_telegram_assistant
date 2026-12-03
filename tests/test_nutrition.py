@@ -155,7 +155,10 @@ async def test_diary_is_off_until_the_person_asks_for_it(
     llm.say("Примерно 520 ккал. Могу вести дневник калорий — включить?")
     await tg.text("сколько калорий в гречке с курицей?")
     assert "log_food" not in tool_names(llm)
-    assert "Выключены, пока пользователь не попросит: «Калории и вес» (calories)" in llm.context()
+    assert (
+        "«Калории и вес» (calories)"
+        in llm.context().split("Выключены, пока пользователь не попросит:")[1].split("\n")[0]
+    )
 
     # Человек согласился: дневник включается и запись делается в том же ходе.
     llm.call(("update_settings", {"unfreeze": ["calories"]}))

@@ -89,21 +89,22 @@ def test_freeze_until_a_date_ends_by_itself() -> None:
 
 def test_opt_in_feature_is_off_until_the_person_enables_it() -> None:
     user = user_with()
-    assert features.not_enabled(user) == OPTIONAL == {"calories", "friends"}
+    assert features.not_enabled(user) == OPTIONAL == {"booking", "calories", "friends"}
     assert "log_food" not in features.allowed_tools(user, NOW)
 
     features.unfreeze(user, ["calories"])  # «включи дневник калорий»
-    assert features.not_enabled(user) == {"friends"} and features.is_on(user, "calories", NOW)
+    assert features.not_enabled(user) == {"booking", "friends"}
+    assert features.is_on(user, "calories", NOW)
     assert "log_food" in features.allowed_tools(user, NOW)
 
     # Дальше она ведёт себя как любая другая: заморозили на срок — потом вернулась сама.
     features.freeze(user, ["calories"], NOW + dt.timedelta(days=2))
     assert not features.is_on(user, "calories", NOW)
     assert features.is_on(user, "calories", NOW + dt.timedelta(days=3))
-    assert features.not_enabled(user) == {"friends"}
+    assert features.not_enabled(user) == {"booking", "friends"}
     # Инструменты таких функций стоят в конце списка: порядок остальных от них не зависит.
     optional = [name for name in registry.names if name not in DEFAULT_TOOLS]
-    assert registry.names == [*DEFAULT_TOOLS, *optional] and len(optional) == 8
+    assert registry.names == [*DEFAULT_TOOLS, *optional] and len(optional) == 14
 
 
 def test_tool_order_does_not_depend_on_the_set() -> None:

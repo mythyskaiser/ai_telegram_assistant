@@ -35,6 +35,7 @@ from app.bot.trace import short_model
 from app.channels import ChannelReader
 from app.db.base import Database
 from app.db.models import (
+    Booking,
     Feedback,
     FoodEntry,
     Friendship,
@@ -73,9 +74,11 @@ from app.services import (
 )
 from app.timeutils import MONTHS_GEN, get_tz, utcnow
 from app.weather import WeatherService
+from app.yclients import YclientsClient
 from tests.fake_google import FakeGoogle
 from tests.fake_telegram_web import FakeChannels
 from tests.fake_weather import FakeWeather, fake_internet
+from tests.fake_yclients import FakeYclients
 
 USER_ID = 1
 # CHECK_DETAILS=1 — печатать учёт каждого обращения к модели: токены, кеш, размышления, цена.
@@ -104,6 +107,7 @@ class World:
 
     db: Database
     google: FakeGoogle
+    salons: FakeYclients = field(default_factory=FakeYclients)
     reply: AgentReply = field(default_factory=lambda: AgentReply(text=""))
     # Сколько всего ушло на прогон: обращений к модели, токенов и рублей.
     calls: int = 0
@@ -1123,6 +1127,144 @@ async def check_bill_rule_deleted(world: World) -> str | None:
     return None if states.get(True) == "cancelled" else f"состояния правил: {states}"
 
 
+SALON_ID = 678
+SALON_LINK = f"https://n12345.yclients.com/company/{SALON_ID}/menu"
+MOSCOW = get_tz("Europe/Moscow")
+
+
+def seed_salon(salons: FakeYclients) -> None:
+    """Салон для сценариев записи: две услуги со словом «стрижка», два мастера.
+
+    Свободное время одинаково в ближайшие дни: «послезавтра» у пользователя и у салона могут
+    оказаться разными датами, если между ними полночь.
+    """
+    salons.add_salon(SALON_ID, "Барбершоп Топор", form_id=12345)
+    salons.add_service(SALON_ID, "Стрижка", 1500, 60)
+    salons.add_service(SALON_ID, "Стрижка бороды", 800, 30)
+    oleg = salons.add_master(SALON_ID, "Олег")
+    anna = salons.add_master(SALON_ID, "Анна")
+    today = utcnow().astimezone(MOSCOW).date()
+    for ahead in range(1, 6):
+        day = today + dt.timedelta(days=ahead)
+        salons.open(SALON_ID, oleg, day, "12:00", "15:00", "16:00")
+        salons.open(SALON_ID, anna, day, "15:00", "17:30")
+
+
+async def _pending(world: World, kind: str) -> list[PendingAction]:
+    async with world.db.session() as session:
+        stmt = (
+            select(PendingAction)
+            .where(PendingAction.kind == kind)
+            .order_by(PendingAction.created_at)
+        )
+        return list((await session.scalars(stmt)).all())
+
+
+async def _day_after_tomorrow(world: World) -> dt.date:
+    return utcnow().astimezone(await _zone(world)).date() + dt.timedelta(days=2)
+
+
+def _draft_problem(draft: dict, day: dt.date, time: str) -> str | None:
+    start = dt.datetime.fromisoformat(draft["start"])
+    if (start.date(), f"{start:%H:%M}") != (day, time):
+        return f"заготовка на {start:%d.%m %H:%M}, ждали {day:%d.%m} {time}"
+    if draft["service_title"] != "Стрижка":
+        return f"услуга: {draft['service_title']}"
+    return "выбран мастер, хотя его не называли" if draft["staff_id"] else None
+
+
+async def check_first_booking_asks_for_phone(world: World) -> str | None:
+    """Первая запись: функция включена, салон найден по ссылке, а для записи нужен телефон."""
+    drafts = await _pending(world, "booking_draft")
+    asked = await _pending(world, "booking")
+    if len(drafts) != 1 or asked:
+        return f"заготовок: {len(drafts)}, вопросов «Записать?»: {len(asked)}"
+    if not world.reply.contact_request:
+        return "кнопка «Поделиться номером» не показана"
+    if world.salons.records:
+        return "запись создана без подтверждения"
+    return _draft_problem(drafts[0].payload, await _day_after_tomorrow(world), "15:00")
+
+
+async def a_known_phone(world: World) -> None:
+    """Человек уже поделился номером; прежние заготовки не мешают следующим сценариям."""
+    async with world.db.session() as session:
+        user = await session.get(User, USER_ID)
+        assert user is not None
+        user.phone = "79161502239"
+        for action in (await session.scalars(select(PendingAction))).all():
+            await session.delete(action)
+        await session.commit()
+
+
+async def check_busy_time_gets_alternatives(world: World) -> str | None:
+    if await _pending(world, "booking"):
+        return "подготовлена запись на время, которого человек не выбирал"
+    text = world.reply.text
+    return None if "15:00" in text or "12:00" in text else "не предложено ближайшее время"
+
+
+async def check_booking_awaits_the_button(world: World) -> str | None:
+    asked = await _pending(world, "booking")
+    if len(asked) != 1 or len(world.reply.confirmations) != 1:
+        return f"вопросов «Записать?»: {len(asked)}, кнопок: {len(world.reply.confirmations)}"
+    if world.salons.records:
+        return "запись создана без нажатия кнопки"
+    if "запис" in world.reply.text.lower() and "записал" in world.reply.text.lower():
+        return "ассистент сказал, что уже записал"
+    return _draft_problem(asked[0].payload, await _day_after_tomorrow(world), "15:00")
+
+
+async def a_made_booking(world: World) -> None:
+    """Запись уже создана: дальше её переносят и отменяют."""
+    await a_known_phone(world)
+    day = await _day_after_tomorrow(world)
+    start = dt.datetime.combine(day, dt.time(15), MOSCOW)
+    async with world.db.session() as session:
+        session.add(
+            Booking(
+                user_id=USER_ID,
+                company_id=SALON_ID,
+                salon_title="Барбершоп Топор",
+                salon_address="Москва, ул. Ленина, 1",
+                timezone="Europe/Moscow",
+                record_id=1,
+                record_hash="h",
+                service_ids=[world.salons.services[SALON_ID][0]["id"]],
+                service_title="Стрижка",
+                starts_at=start,
+                seconds=3600,
+            )
+        )
+        await session.commit()
+
+
+async def check_move_awaits_the_button(world: World) -> str | None:
+    asked = await _pending(world, "booking_move")
+    if len(asked) != 1:
+        return f"вопросов «Перенести?»: {len(asked)}"
+    start = dt.datetime.fromisoformat(asked[0].payload["start"])
+    day = await _day_after_tomorrow(world)
+    ok = (start.date(), f"{start:%H:%M}") == (day, "16:00")
+    return None if ok else f"перенос на {start:%d.%m %H:%M}, ждали {day:%d.%m} 16:00"
+
+
+async def check_cancel_awaits_the_button(world: World) -> str | None:
+    asked = await _pending(world, "booking_cancel")
+    async with world.db.session() as session:
+        items = list((await session.scalars(select(Booking))).all())
+    if len(asked) != 1 or [item.status for item in items] != ["active"]:
+        return f"вопросов «Отменить?»: {len(asked)}, записи: {[i.status for i in items]}"
+    return None
+
+
+async def check_phone_saved(world: World) -> str | None:
+    async with world.db.session() as session:
+        user = await session.get(User, USER_ID)
+        assert user is not None
+        return None if user.phone == "79031112233" else f"телефон: {user.phone}"
+
+
 async def offer_a_plan(world: World) -> None:
     """Ассистент уже предложил расписание и спросил, записывать ли: дальше человек согласится."""
     zone = await _zone(world)
@@ -1582,6 +1724,36 @@ SCENARIOS = [
         fresh=True,
     ),
     Scenario("Удали правило про счета", {"delete_rule"}, check_bill_rule_deleted, fresh=True),
+    # Запись в салон: функция включается по первой просьбе, запись — только после кнопки.
+    Scenario(
+        f"Запиши меня на стрижку послезавтра в 15:00, вот салон: {SALON_LINK}",
+        {"propose_booking"},
+        check_first_booking_asks_for_phone,
+        fresh=True,
+        also_ok=frozenset({"update_settings"}),
+    ),
+    Scenario(
+        "Запиши меня в Топор на стрижку послезавтра в 14:00",
+        {"find_booking_slots"},
+        check_busy_time_gets_alternatives,
+        fresh=True,
+        prepare=a_known_phone,
+    ),
+    Scenario("Давай на 15:00", {"propose_booking"}, check_booking_awaits_the_button),
+    Scenario(
+        "Перенеси мою стрижку на 16:00 того же дня",
+        {"move_booking"},
+        check_move_awaits_the_button,
+        fresh=True,
+        prepare=a_made_booking,
+    ),
+    Scenario("Отмени запись на стрижку", {"cancel_booking"}, check_cancel_awaits_the_button),
+    Scenario(
+        "Мой телефон для записи в салоны +7 903 111-22-33",
+        {"set_booking_contact"},
+        check_phone_saved,
+        fresh=True,
+    ),
     # Согласие на предложенное расписание: несколько шагов, и ответ должен подытожить все,
     # а не только последний (так было с «ответом вместе с действием» в первой версии).
     Scenario(
@@ -1646,6 +1818,8 @@ async def run(first: int, last: int) -> int:
     google = FakeGoogle()
     seed_google(google)
     site = FakeChannels()
+    salons = FakeYclients()
+    seed_salon(salons)
     for username, title in (
         ("ru2ch", "Ньюсач/Двач"),
         ("toporlive", "Топор Live"),
@@ -1658,7 +1832,7 @@ async def run(first: int, last: int) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         db = Database(f"sqlite+aiosqlite:///{Path(tmp) / 'check.db'}")
         await db.create_schema()
-        transport = fake_internet(google, FakeWeather(), site)
+        transport = fake_internet(google, FakeWeather(), site, yclients=salons)
         async with httpx.AsyncClient(transport=transport) as http:
             oauth = GoogleOAuth(
                 client_id="check", client_secret="check", redirect_uri="http://localhost/cb",
@@ -1679,6 +1853,7 @@ async def run(first: int, last: int) -> int:
                 google=GoogleGateway(oauth, http),
                 weather=WeatherService(http),
                 channels=ChannelReader(http, page_delay=0),
+                salons=YclientsClient(http, salons.token),
                 request_timeout=settings.llm_timeout,
             )
             async with db.session() as session:
@@ -1733,7 +1908,7 @@ async def run(first: int, last: int) -> int:
                 )
                 await session.commit()
 
-            world = World(db=db, google=google)
+            world = World(db=db, google=google, salons=salons)
             world.matcher = MailMatcher(
                 create_llm_client(
                     base_url=settings.llm_base_url,

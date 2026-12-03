@@ -24,6 +24,7 @@ from app.errors import AssistantError
 from app.google.gateway import GoogleGateway
 from app.services.users import now_for, tz_of
 from app.weather import WeatherService
+from app.yclients import YclientsClient
 
 log = logging.getLogger(__name__)
 
@@ -96,6 +97,8 @@ class ToolContext:
     weather: WeatherService
     # Чтение публичных каналов; None — новости на этом боте выключены.
     channels: ChannelReader | None = None
+    # Онлайн-запись в салоны; None или «не настроен» — на этом боте её нет.
+    salons: YclientsClient | None = None
     limits: ToolLimits = field(default_factory=ToolLimits)
     confirmations: list[Confirmation] = field(default_factory=list)
     saved_facts: list[SavedFact] = field(default_factory=list)
@@ -112,6 +115,8 @@ class ToolContext:
     web_queries: list[str] = field(default_factory=list)
     # В этом ходе добавлены каналы для новостей: платная сводка следом сама не запускается.
     news_channels_added: bool = False
+    # Для записи в салон нужен телефон: бот покажет кнопку «Поделиться номером».
+    contact_request: bool = False
     # В этом ходе функцию заморозили или вернули: набор инструментов нужно собрать заново.
     features_changed: bool = False
 
