@@ -21,7 +21,15 @@ from app.channels import ChannelError, ChannelReader, Post, parse_page, parse_re
 from app.db.models import AppState, NewsChannel, User, WebSearchLog
 from app.deps import Deps
 from app.errors import LLMError
-from app.llm.digest import Story, parse_stories, render_posts
+from app.llm.digest import (
+    DigestBuilder,
+    Story,
+    interleave,
+    parse_stories,
+    render_posts,
+    split_posts,
+)
+from app.llm.providers import Backup
 from app.llm.tools.registry import ToolLimits
 from app.scheduler import jobs
 from app.services import news
@@ -871,6 +879,131 @@ async def test_failed_digest_is_explained_and_costs_nothing(
     # Неудачи не расходуют суточный предел и не сдвигают начало следующей сводки.
     assert await digest_logs(deps) == [] and telegraph.pages == []
     assert (await stored_user(deps)).news_last_at is None
+
+
+# --- сводка по частям: фильтр содержания, короткий ответ, запасной сервис ---
+
+
+def some_posts(count: int, bad: int | None = None) -> list[Post]:
+    """Посты одного канала; пост с номером `bad` содержит слово, на котором срабатывает фильтр."""
+    when = dt.datetime(2026, 11, 28, 12, 0, tzinfo=dt.UTC)
+    return [
+        Post(
+            channel="ru2ch",
+            number=number,
+            when=when + dt.timedelta(minutes=number),
+            text=f"Новость {number}" + (" запретное" if number == bad else ""),
+        )
+        for number in range(1, count + 1)
+    ]
+
+
+def test_posts_are_split_evenly_and_stories_are_interleaved() -> None:
+    posts = some_posts(8)
+    assert [len(part) for part in split_posts(posts, 3)] == [3, 3, 2]
+    assert [len(part) for part in split_posts(posts, 4)] == [4, 4]
+    assert [len(part) for part in split_posts(some_posts(110), 40)] == [37, 37, 36]
+    assert split_posts(posts, 0) == [posts] and split_posts(posts, 8) == [posts]
+    # В каждой части важное идёт первым, поэтому части складываются по очереди.
+    assert interleave(["аб", "вгд", "е"]) == list("авебгд")  # type: ignore[list-item]
+
+
+async def test_digest_is_built_around_the_posts_the_model_refuses(
+    digest_llm: FakeDigestLLM, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO")
+    digest_llm.refuse_word = "запретное"
+    builder = DigestBuilder(digest_llm, model="giga")  # type: ignore[arg-type]
+    digest = await builder.build(some_posts(8, bad=6), {})
+    # Отказ на весь запрос делит посты пополам, пока не найдётся тот самый пост: 8 → 4 → 2 → 1.
+    assert sorted(len(digest_llm.posts(i)) for i in range(len(digest_llm.requests))) == [
+        1, 1, 2, 2, 4, 4, 8,
+    ]  # fmt: skip
+    # В сводке всё, кроме него, и каждый сюжет ссылается на свой пост.
+    assert digest.skipped == 1 and len(digest.stories) == 7
+    assert sorted(story.posts[0].number for story in digest.stories) == [1, 2, 3, 4, 5, 7, 8]
+    assert all(story.title.endswith(f"Новость {story.posts[0].number}") for story in digest.stories)
+    assert "запросов к модели 7, пропущено из-за фильтра содержания 1" in caplog.text
+
+    # Модель не стала читать вообще ничего — это ошибка с понятной причиной.
+    with pytest.raises(LLMError, match="фильтр содержания"):
+        await builder.build(some_posts(2, bad=1)[:1], {})
+
+
+async def test_posts_go_to_the_model_in_portions(digest_llm: FakeDigestLLM) -> None:
+    builder = DigestBuilder(digest_llm, model="giga", posts_per_request=3)  # type: ignore[arg-type]
+    digest = await builder.build(some_posts(8), {})
+    assert sorted(len(digest_llm.posts(i)) for i in range(3)) == [2, 3, 3]
+    assert len(digest_llm.requests) == 3 and digest.skipped == 0
+    # Первые сюжеты каждой части стоят в начале сводки, и номера постов не перепутаны.
+    assert [story.posts[0].number for story in digest.stories] == [1, 4, 7, 2, 5, 8, 3, 6]
+    assert digest.cost == pytest.approx(0.57 * 3)
+
+    # Ответ не поместился в предел длины и оборвался: та же часть пишется двумя половинами.
+    digest_llm.requests.clear()
+    digest_llm.cut_over = 4
+    digest = await DigestBuilder(digest_llm, model="giga").build(some_posts(8), {})  # type: ignore[arg-type]
+    assert sorted(len(digest_llm.posts(i)) for i in range(3)) == [4, 4, 8]
+    assert len(digest.stories) == 8
+    # Обычный непонятный ответ делить бессмысленно — это ошибка.
+    digest_llm.cut_over, digest_llm.reply = None, "извините"
+    with pytest.raises(LLMError, match="в непонятном виде"):
+        await DigestBuilder(digest_llm, model="giga").build(some_posts(8), {})  # type: ignore[arg-type]
+
+
+async def test_digest_on_the_main_service_falls_back_to_the_backup_model(
+    digest_llm: FakeDigestLLM,
+) -> None:
+    spare = FakeDigestLLM()
+    backup = Backup(spare, model="spare", probe_after=60.0)  # type: ignore[arg-type]
+    builder = DigestBuilder(digest_llm, model="giga", backup=backup)  # type: ignore[arg-type]
+
+    # Основной сервис давно не отвечал: сначала крошечный запрос, потом большая сводка.
+    digest = await builder.build(some_posts(3), {})
+    probe, real = digest_llm.requests
+    assert probe["max_tokens"] == 1 and real["model"] == "giga" and len(digest.stories) == 3
+    assert spare.requests == [] and not backup.main_down and not backup.probe_due
+
+    # Основной сервис отказал: ту же сводку пишет запасная модель, и человек её получает.
+    digest_llm.error = openai.APIConnectionError(request=httpx.Request("POST", "https://llm.test"))
+    digest = await builder.build(some_posts(3), {})
+    assert len(digest.stories) == 3 and [r["model"] for r in spare.requests] == ["spare"]
+    assert len(digest_llm.requests) == 3 and backup.main_down
+    # Пока отказ свеж, основной сервис не трогают вовсе.
+    await builder.build(some_posts(2), {})
+    assert len(digest_llm.requests) == 3 and len(spare.requests) == 2
+
+    # Простой, и сервис не отвечает даже на проверочный запрос: большой запрос ему не уходит.
+    backup.main_answered()
+    backup._answered_at -= 120
+    await builder.build(some_posts(2), {})
+    assert [r.get("max_tokens") for r in digest_llm.requests[3:]] == [1, 1] and backup.main_down
+    assert len(spare.requests) == 3
+
+
+async def test_skipped_posts_are_mentioned_in_the_digest(
+    deps: Deps, telegram: FakeTelegram, site: FakeChannels, digest_llm: FakeDigestLLM,
+    telegraph: FakeTelegraph, user: User,
+) -> None:  # fmt: skip
+    await subscribe(deps, site, ("ru2ch", "Ньюсач/Двач"))
+    for number in range(4):
+        site.add_post("ru2ch", f"Новость {number}" + (" запретное" if number == 2 else ""))
+    digest_llm.refuse_word = "запретное"
+    telegram.clear()
+    assert await make_digest(deps) is True
+    (text,) = telegram.texts
+    assert "1 канал · 4 поста → 3 сюжета" in text and "Читать статью" in text
+    assert text.endswith("<i>Модель не стала читать 1 пост: сработал её фильтр содержания.</i>")
+    assert "запретное" not in telegraph.text()
+
+    # Без статьи та же пометка стоит в конце сводки в чате.
+    telegraph.fail_with = "FLOOD_WAIT_300"
+    site.add_post("ru2ch", "Ещё запретное", minutes_ago=0)
+    site.add_post("ru2ch", "Свежая новость", minutes_ago=0)
+    assert await make_digest(deps) is True
+    assert telegram.last_text.endswith(
+        "</blockquote>\n\n<i>Модель не стала читать 1 пост: сработал её фильтр содержания.</i>"
+    )
 
 
 # --- расписание ---

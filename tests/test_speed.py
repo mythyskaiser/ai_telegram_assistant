@@ -425,6 +425,14 @@ async def test_backup_settings_reach_every_part_of_the_bot(deps: Deps, settings:
         "giga/main (сложные просьбы — openai/gpt-6-luna-pro); запасной сервис — spare/model"
     )
 
+    # Сводку основной сервис пишет, только если для неё названа его же модель; запасной
+    # тогда остаётся подстраховкой.
+    assert built.digest._backup is None and built.digest._per_request == 0
+    giga_news = both.model_copy(update={"news_model": "giga/main", "news_posts_per_request": 40})
+    rebuilt = main.build_deps(giga_news, deps.bot, deps.db, deps.http)
+    assert rebuilt.digest is not None and rebuilt.digest._client is rebuilt.agent._client
+    assert rebuilt.digest._backup is rebuilt.agent._backup and rebuilt.digest._per_request == 40
+
     # Запасной сервис задаётся целиком: адрес без ключа и модели — ошибка в настройках.
     base = {name: getattr(settings, name) for name in Settings.model_fields}
     with pytest.raises(ValueError, match="задан не полностью"):

@@ -20,11 +20,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 
+import openai
 from openai import AsyncOpenAI
 
 from app.llm.tier import ServiceTier
+
+log = logging.getLogger(__name__)
 
 # Столько секунд после отказа основного сервиса диалог ведёт запасная модель; потом бот
 # пробует основной снова. Меньше — чаще ждать отказа, больше — дольше не замечать, что
@@ -90,3 +95,20 @@ class Backup:
         self._failing = False
         self._down_until = 0.0
         self._answered_at = time.monotonic()
+
+
+async def alive(client: AsyncOpenAI, model: str) -> bool:
+    """Проверочный запрос: отвечает ли сервис. Он крошечный, и его отказ почти ничего не стоит."""
+    for attempt in range(1, PROBE_ATTEMPTS + 1):
+        try:
+            async with asyncio.timeout(PROBE_TIMEOUT):
+                await client.chat.completions.create(
+                    model=model, messages=[{"role": "user", "content": "Привет"}], max_tokens=1
+                )
+            return True
+        except (TimeoutError, openai.APIError) as exc:
+            log.warning(
+                "основной сервис моделей не ответил на проверочный запрос (попытка %d из %d): %s",
+                attempt, PROBE_ATTEMPTS, exc,
+            )  # fmt: skip
+    return False

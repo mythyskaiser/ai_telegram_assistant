@@ -418,6 +418,10 @@ class FakeDigestLLM:
         self.error: Exception | None = None
         # Модель отказалась читать посты: сработал её фильтр содержания.
         self.refuses = False
+        # Фильтр срабатывает только на запрос, где есть это слово.
+        self.refuse_word: str | None = None
+        # Ответ на запрос, где постов больше стольких, не помещается и обрывается.
+        self.cut_over: int | None = None
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
 
     def posts(self, request_index: int = -1) -> list[str]:
@@ -429,11 +433,21 @@ class FakeDigestLLM:
         self.requests.append(copy.deepcopy(kwargs))
         if self.error is not None:
             raise self.error
-        if self.refuses:
+        if kwargs.get("max_tokens") == 1:  # проверочный запрос, а не сводка
+            choice = SimpleNamespace(message=SimpleNamespace(content=""), finish_reason="length")
+            return SimpleNamespace(choices=[choice], usage=None)
+        body = kwargs["messages"][1]["content"]
+        if self.refuses or (self.refuse_word and self.refuse_word in body):
             choice = SimpleNamespace(
                 message=SimpleNamespace(content=""), finish_reason="content_filter"
             )
             return SimpleNamespace(choices=[choice], usage=SimpleNamespace(cost=0.0))
+        if self.cut_over is not None and len(self.posts()) > self.cut_over:
+            choice = SimpleNamespace(
+                message=SimpleNamespace(content='{"stories": [{"title": "Начало'),
+                finish_reason="length",
+            )
+            return SimpleNamespace(choices=[choice], usage=SimpleNamespace(cost=self.cost))
         content = self.reply
         if content is None:
             stories = [

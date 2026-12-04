@@ -183,6 +183,14 @@ def _failed_line(failed: Sequence[str]) -> str:
     return f"\n\n<i>Не удалось прочитать: {esc(', '.join(failed))}.</i>" if failed else ""
 
 
+def _skipped_line(skipped: int) -> str:
+    """Посты, которые модель читать отказалась: человек должен знать, что сводка неполная."""
+    if not skipped:
+        return ""
+    word = plural(skipped, "пост", "поста", "постов")
+    return f"\n\n<i>Модель не стала читать {skipped} {word}: сработал её фильтр содержания.</i>"
+
+
 def _story_block(story: Story, titles: Mapping[str, str]) -> str:
     """Сюжет для чата: заголовок, пересказ и ссылки на исходные посты — по одной на канал."""
     first: dict[str, Post] = {}
@@ -203,7 +211,7 @@ def _top(label: str, counts: str, article: Article) -> str:
 
 
 def format_article_digest(
-    label: str, counts: str, article: Article, url: str, failed: Sequence[str]
+    label: str, counts: str, article: Article, url: str, failed: Sequence[str], skipped: int = 0
 ) -> str:
     """Сводка одним сообщением: шапка, заголовки главного и ссылка на статью.
 
@@ -213,8 +221,10 @@ def format_article_digest(
     stories = len(article.main) + len(article.extra)
     word = plural(stories, "сюжет", "сюжета", "сюжетов")
     link = f'<a href="{html.escape(url, quote=True)}">Читать статью</a>'
-    return f"{_top(label, counts, article)}📖 {link} — {stories} {word} с картинками." + (
-        _failed_line(failed)
+    return (
+        f"{_top(label, counts, article)}📖 {link} — {stories} {word} с картинками."
+        + _failed_line(failed)
+        + _skipped_line(skipped)
     )
 
 
@@ -224,6 +234,7 @@ def format_digest(
     article: Article,
     titles: Mapping[str, str],
     failed: Sequence[str],
+    skipped: int = 0,
 ) -> list[str]:
     """Сводка целиком в чате — по одному тексту на сообщение. Нужна, когда статьи нет.
 
@@ -253,7 +264,7 @@ def format_digest(
     if hidden:
         word = plural(hidden, "сюжет", "сюжета", "сюжетов")
         messages[-1] += f"\n\n<i>Ещё {hidden} {word} из главного сюда не поместились.</i>"
-    messages[-1] += _failed_line(failed)
+    messages[-1] += _failed_line(failed) + _skipped_line(skipped)
     return messages
 
 
@@ -397,6 +408,7 @@ async def _deliver(
     article: Article,
     titles: Mapping[str, str],
     failed: Sequence[str],
+    skipped: int = 0,
 ) -> None:
     """Присылает сводку: статьёй, если она опубликовалась, иначе — текстом в чат."""
     publishing = asyncio.ensure_future(_publish_quietly(deps, user_id, title, article))
@@ -407,12 +419,12 @@ async def _deliver(
     if url is not None:
         await deps.bot.send_message(
             user_id,
-            format_article_digest(label, counts, article, url, failed),
+            format_article_digest(label, counts, article, url, failed, skipped),
             # По ссылке на статью Telegram показывает кнопку «Быстрый просмотр».
             link_preview_options=LinkPreviewOptions(is_disabled=False, url=url),
         )
         return
-    for text in format_digest(label, counts, article, titles, failed):
+    for text in format_digest(label, counts, article, titles, failed, skipped):
         await send_html(deps.bot, user_id, text)
     if not publishing.done():
         deps.spawn(_send_late_link(deps, user_id, publishing, article))
@@ -485,7 +497,7 @@ async def _run(deps: Deps, user_id: int, source: Source, announce: bool) -> bool
 
     await _deliver(
         deps, user_id, label=label, counts=counts, title=f"Новости {label} · {day}",
-        article=article, titles=titles, failed=failed,
+        article=article, titles=titles, failed=failed, skipped=digest.skipped,
     )  # fmt: skip
 
     async with deps.db.session() as session:

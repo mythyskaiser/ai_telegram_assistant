@@ -84,6 +84,9 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
     # Всё, кроме самого диалога, идёт через запасной сервис, если он задан.
     side_client = backup.client if backup else client
     side_tier = backup.tier if backup else tier
+    # Сводку основной сервис пишет, только если для неё названа его же модель; при его отказе
+    # её допишет запасная модель.
+    news_on_main = backup is not None and settings.news_model == settings.llm_model
     agent = Agent(
         client,
         model=settings.llm_model,
@@ -133,10 +136,12 @@ def build_deps(settings: Settings, bot: Bot, db: Database, http: httpx.AsyncClie
             service_tier=side_tier,
         ),
         digest=DigestBuilder(
-            side_client,
+            client if news_on_main else side_client,
             model=settings.news_model,
             timeout=settings.news_timeout,
-            service_tier=side_tier,
+            service_tier=tier if news_on_main else side_tier,
+            posts_per_request=settings.news_posts_per_request,
+            backup=backup if news_on_main else None,
         )
         if settings.news_enabled
         else None,

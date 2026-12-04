@@ -565,7 +565,7 @@ class Agent:
         reason = providers.RESTING
         if not backup.main_down:
             try:
-                if backup.probe_due and not await self._main_alive():
+                if backup.probe_due and not await providers.alive(self._client, model):
                     raise LLMError(providers.PROBE_FAILED)
                 # Когда есть запасной сервис, основной не ждут дважды: так ответ придёт раньше.
                 result = await self._request(
@@ -589,25 +589,6 @@ class Agent:
         )  # fmt: skip
         step.fallback = reason
         return message, step
-
-    async def _main_alive(self) -> bool:
-        """Крошечный запрос основному сервису: отвечает ли он (см. app.llm.providers)."""
-        for attempt in range(1, providers.PROBE_ATTEMPTS + 1):
-            try:
-                async with asyncio.timeout(providers.PROBE_TIMEOUT):
-                    await self._client.chat.completions.create(
-                        model=self._model,
-                        messages=[{"role": "user", "content": "Привет"}],
-                        max_tokens=1,
-                    )
-                return True
-            except (TimeoutError, openai.APIError) as exc:
-                log.warning(
-                    "основной сервис моделей не ответил на проверочный запрос "
-                    "(попытка %d из %d): %s",
-                    attempt, providers.PROBE_ATTEMPTS, exc,
-                )  # fmt: skip
-        return False
 
     async def _request(
         self,

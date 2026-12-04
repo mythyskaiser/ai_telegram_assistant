@@ -4,6 +4,13 @@
 постов и каналов склеены в один, реклама отброшена, важное — в начале. Ссылки на посты
 модель не пишет: она называет только номера, а адреса подставляет код, поэтому выдумать
 источник она не может.
+
+Модели со строгим фильтром содержания (GigaChat) отклоняют запрос целиком, если им не нравится
+хотя бы один пост, — обычно это новости о политике и происшествиях. Такой отказ приходит сразу
+и почти ничего не стоит, поэтому посты делятся пополам, пока не найдутся те самые: сводка
+собирается из остальных, а пропущенные посты считаются. Так же делится запрос, ответ на
+который не поместился в предел длины ответа. Моделям с коротким ответом посты сразу отдаются
+порциями (`posts_per_request`); части пишутся одновременно и потом складываются.
 """
 
 from __future__ import annotations
@@ -20,6 +27,7 @@ from openai import AsyncOpenAI
 
 from app.channels import Post
 from app.errors import LLMError
+from app.llm import providers
 from app.llm.tier import ServiceTier
 from app.llm.usage import refused
 
@@ -28,12 +36,14 @@ log = logging.getLogger(__name__)
 # Сбой связи или провайдера не должен стоить человеку всей сводки: запрос повторяется.
 ATTEMPTS = 2
 RETRY_PAUSE = 2.0
-# Что видит человек, когда модель не стала читать посты из-за своего фильтра содержания.
+# Что видит человек, когда модель не стала читать ни одного поста из-за фильтра содержания.
 REFUSED = (
     "Модель отказалась читать эти посты: сработал её фильтр содержания — так бывает с новостями "
     "о политике и происшествиях. Исправить это может владелец бота: выбрать для сводки другую "
     "модель."
 )
+# Сколько частей сводки пишется одновременно.
+PARALLEL = 3
 # Сколько знаков одного поста уходит в модель: суть новости всегда в начале.
 POST_CHARS = 700
 MAX_TITLE = 140
@@ -81,6 +91,41 @@ class Story:
 class Digest:
     stories: list[Story]
     cost: float | None = None  # в рублях, если провайдер сообщил
+    # Посты, которые модель отказалась читать: сработал её фильтр содержания.
+    skipped: int = 0
+
+
+@dataclass
+class _Part:
+    """Сводка части постов."""
+
+    stories: list[Story]
+    skipped: int = 0
+    cost: float | None = None
+    requests: int = 0
+
+
+def split_posts(posts: Sequence[Post], per_request: int) -> list[Sequence[Post]]:
+    """Делит посты на идущие подряд порции не больше `per_request`, примерно равные."""
+    if per_request <= 0 or len(posts) <= per_request:
+        return [posts]
+    count = -(-len(posts) // per_request)
+    size = -(-len(posts) // count)
+    return [posts[start : start + size] for start in range(0, len(posts), size)]
+
+
+def interleave(parts: Sequence[Sequence[Story]]) -> list[Story]:
+    """Складывает сюжеты частей по очереди: в каждой части важное идёт первым."""
+    merged: list[Story] = []
+    for index in range(max((len(part) for part in parts), default=0)):
+        merged += [part[index] for part in parts if index < len(part)]
+    return merged
+
+
+def _sum(first: float | None, second: float | None) -> float | None:
+    if first is None or second is None:
+        return first if second is None else second
+    return first + second
 
 
 def render_posts(posts: Sequence[Post], titles: Mapping[str, str]) -> str:
@@ -146,18 +191,114 @@ class DigestBuilder:
         timeout: float = 180.0,
         max_stories: int = 60,
         service_tier: ServiceTier | None = None,
+        posts_per_request: int = 0,
+        backup: providers.Backup | None = None,
     ) -> None:
+        """`posts_per_request` — сколько постов отдавать модели за один запрос; 0 — все сразу.
+        `backup` задаётся, когда сводку пишет основной сервис моделей: при его отказе её
+        допишет запасная модель (см. app.llm.providers).
+        """
         self._client = client
         self._model = model
         self._timeout = timeout
         self._max_stories = max_stories
         self._tier = service_tier or ServiceTier()
+        self._per_request = posts_per_request
+        self._backup = backup
+        self._slots = asyncio.Semaphore(PARALLEL)
 
     async def build(self, posts: Sequence[Post], titles: Mapping[str, str]) -> Digest:
         """Собирает сюжеты из постов. `titles` — названия каналов по их именам."""
+        await self._wake_main()
+        parts = await asyncio.gather(
+            *(self._part(chunk, titles) for chunk in split_posts(posts, self._per_request))
+        )
+        stories = interleave([part.stories for part in parts])[: self._max_stories]
+        skipped = sum(part.skipped for part in parts)
+        cost: float | None = None
+        for part in parts:
+            cost = _sum(cost, part.cost)
+        requests = sum(part.requests for part in parts)
+        if requests > 1 or skipped:
+            log.info(
+                "сводка новостей: постов %d, запросов к модели %d, пропущено из-за фильтра "
+                "содержания %d",
+                len(posts), requests, skipped,
+            )  # fmt: skip
+        if not stories:
+            if skipped:
+                log.warning(
+                    "сводка новостей: модель отказалась читать все посты (фильтр содержания) — "
+                    "выбери для сводки другую модель в NEWS_MODEL"
+                )
+                raise LLMError(REFUSED)
+            raise LLMError("Модель не нашла в постах новостей для сводки.")
+        return Digest(stories=stories, cost=cost, skipped=skipped)
+
+    async def _part(self, posts: Sequence[Post], titles: Mapping[str, str]) -> _Part:
+        """Сводка части постов. Отказ фильтра и обрезанный ответ делят часть пополам."""
+        async with self._slots:
+            response = await self._ask(posts, titles)
+        cost = getattr(response.usage, "cost", None) if response.usage else None
+        part = _Part([], cost=float(cost) if isinstance(cost, int | float) else None, requests=1)
+        if refused(response):
+            if len(posts) == 1:
+                part.skipped = 1  # тот самый пост, который модель читать не стала
+                return part
+            return await self._halves(posts, titles, part)
+        choice = response.choices[0] if response.choices else None
+        content = choice.message.content if choice is not None else None
+        if not content:
+            raise LLMError("Модель вернула пустую сводку.")
+        try:
+            part.stories = parse_stories(content, posts, self._max_stories)
+        except LLMError:
+            # Ответ не поместился в предел длины и оборвался: по частям он поместится.
+            if getattr(choice, "finish_reason", None) != "length" or len(posts) == 1:
+                raise
+            return await self._halves(posts, titles, part)
+        return part
+
+    async def _halves(
+        self, posts: Sequence[Post], titles: Mapping[str, str], spent: _Part
+    ) -> _Part:
+        middle = len(posts) // 2
+        left, right = await asyncio.gather(
+            self._part(posts[:middle], titles), self._part(posts[middle:], titles)
+        )
+        return _Part(
+            stories=interleave([left.stories, right.stories]),
+            skipped=left.skipped + right.skipped,
+            cost=_sum(spent.cost, _sum(left.cost, right.cost)),
+            requests=spent.requests + left.requests + right.requests,
+        )
+
+    async def _wake_main(self) -> None:
+        """После простоя проверяет основной сервис крошечным запросом (см. app.llm.providers).
+
+        Запрос сводки большой, и его отказ у сервиса с квотой стоит дорого.
+        """
+        backup = self._backup
+        if backup is None or backup.main_down or not backup.probe_due:
+            return
+        if await providers.alive(self._client, self._model):
+            backup.main_answered()
+        else:
+            self._main_failed(providers.PROBE_FAILED)
+
+    def _main_failed(self, reason: str) -> None:
+        backup = self._backup
+        assert backup is not None
+        log.log(
+            logging.ERROR if backup.main_failed() else logging.WARNING,
+            "основной сервис моделей отказал (%s): %s сводку пишет запасная модель %s",
+            reason, backup.rest, backup.model,
+        )  # fmt: skip
+
+    async def _ask(self, posts: Sequence[Post], titles: Mapping[str, str]) -> Any:
+        """Запрос сводки. При отказе основного сервиса тот же запрос уходит запасной модели."""
         system = _SYSTEM.format(sections=", ".join(SECTIONS), max_stories=self._max_stories)
         request: dict[str, Any] = {
-            "model": self._model,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": render_posts(posts, titles)},
@@ -166,37 +307,44 @@ class DigestBuilder:
             # Сводка пишется дольше обычного ответа: у неё свой предел ожидания.
             "timeout": self._timeout,
         }
-        response = None
-        for attempt in range(1, ATTEMPTS + 1):
+        backup = self._backup
+        if backup is None:
+            return await self._send(self._client, self._tier, self._model, request, ATTEMPTS)
+        if not backup.main_down:
+            try:
+                # Когда есть запасной сервис, основной не ждут дважды.
+                response = await self._send(self._client, self._tier, self._model, request, 1)
+            except LLMError as exc:
+                self._main_failed(str(exc).rstrip("."))
+            else:
+                backup.main_answered()
+                return response
+        return await self._send(backup.client, backup.tier, backup.model, request, ATTEMPTS)
+
+    async def _send(
+        self,
+        client: AsyncOpenAI,
+        tier: ServiceTier,
+        model: str,
+        request: dict[str, Any],
+        attempts: int,
+    ) -> Any:
+        """Один запрос с повтором: сбой связи не должен стоить человеку всей сводки."""
+        for attempt in range(1, attempts + 1):
             try:
                 async with asyncio.timeout(self._timeout):
-                    response = await self._tier.create(self._client, **request)
-                break
+                    return await tier.create(client, model=model, **request)
             except (TimeoutError, openai.APITimeoutError) as exc:
                 # Сводка и так ждёт минуты: второй раз столько же человек ждать не станет.
                 raise LLMError("Модель не успела собрать сводку. Попробуй ещё раз позже.") from exc
             except openai.APIError as exc:
                 log.warning(
-                    "сводка новостей: ошибка модели (попытка %d из %d): %s", attempt, ATTEMPTS, exc
-                )
-                if attempt == ATTEMPTS:
+                    "сводка новостей: ошибка модели %s (попытка %d из %d): %s",
+                    model, attempt, attempts, exc,
+                )  # fmt: skip
+                if attempt == attempts:
                     raise LLMError(
                         "Модель сейчас недоступна, сводку собрать не получилось."
                     ) from exc
                 await asyncio.sleep(RETRY_PAUSE)
-        assert response is not None
-        if refused(response):
-            # Модель не стала читать посты: чаще всего это новости о политике и происшествиях.
-            log.warning(
-                "сводка новостей: модель %s отказалась обрабатывать посты (фильтр содержания) — "
-                "выбери для сводки другую модель в NEWS_MODEL",
-                self._model,
-            )
-            raise LLMError(REFUSED)
-        if not response.choices or not response.choices[0].message.content:
-            raise LLMError("Модель вернула пустую сводку.")
-        stories = parse_stories(response.choices[0].message.content, posts, self._max_stories)
-        if not stories:
-            raise LLMError("Модель не нашла в постах новостей для сводки.")
-        cost = getattr(response.usage, "cost", None) if response.usage else None
-        return Digest(stories=stories, cost=float(cost) if isinstance(cost, int | float) else None)
+        raise LLMError("Модель сейчас недоступна, сводку собрать не получилось.")  # недостижимо

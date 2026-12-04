@@ -31,6 +31,8 @@ from app.channels import ChannelError, ChannelReader, Post
 from app.errors import AssistantError
 from app.llm.agent import create_llm_client
 from app.llm.digest import DigestBuilder
+from app.llm.providers import Backup
+from app.llm.tier import ServiceTier
 from app.telegraph import API_URLS, MAX_CONTENT_BYTES, Telegraph, TelegraphError, content_size
 
 
@@ -71,10 +73,17 @@ class NewsSettings(BaseSettings):
 
     llm_base_url: str = "https://routerai.ru/api/v1"
     llm_api_key: SecretStr
-    # Сводку, как и в боте, пишет запасной сервис моделей, если он задан.
+    # Как и в боте: с запасным сервисом сводку пишет он, а основной — только если в
+    # NEWS_MODEL названа та же модель, что в LLM_MODEL.
+    llm_model: str = "openai/gpt-6-luna"
+    llm_service_tier: str = "priority"
     llm_backup_base_url: str = ""
     llm_backup_api_key: SecretStr = SecretStr("")
+    llm_backup_model: str = ""
+    llm_backup_service_tier: str = ""
+    llm_probe_after: float = 0.0
     news_model: str = "openai/gpt-6-luna"
+    news_posts_per_request: int = 0
     news_timeout: float = 180.0
     news_main_stories: int = 25
     news_max_posts: int = 240
@@ -114,19 +123,36 @@ async def run(references: list[str], hours: float, publish: bool) -> int:
         posts.sort(key=lambda p: (p.when, p.channel, p.number))
         posts = posts[-settings.news_max_posts :]
 
-        builder = DigestBuilder(
-            create_llm_client(
-                base_url=settings.llm_backup_base_url or settings.llm_base_url,
-                api_key=(
-                    settings.llm_backup_api_key
-                    if settings.llm_backup_base_url
-                    else settings.llm_api_key
-                ).get_secret_value(),
-                timeout=settings.news_timeout,
-            ),
-            model=settings.news_model,
+        primary = create_llm_client(
+            base_url=settings.llm_base_url,
+            api_key=settings.llm_api_key.get_secret_value(),
             timeout=settings.news_timeout,
         )
+        backup = None
+        if settings.llm_backup_base_url and settings.llm_backup_model:
+            backup = Backup(
+                create_llm_client(
+                    base_url=settings.llm_backup_base_url,
+                    api_key=settings.llm_backup_api_key.get_secret_value(),
+                    timeout=settings.news_timeout,
+                ),
+                model=settings.llm_backup_model,
+                tier=ServiceTier(settings.llm_backup_service_tier),
+                probe_after=settings.llm_probe_after,
+            )
+        on_main = backup is None or settings.news_model == settings.llm_model
+        builder = DigestBuilder(
+            primary if on_main or backup is None else backup.client,
+            model=settings.news_model,
+            timeout=settings.news_timeout,
+            service_tier=ServiceTier(settings.llm_service_tier)
+            if on_main or backup is None
+            else backup.tier,
+            posts_per_request=settings.news_posts_per_request,
+            backup=backup if on_main else None,
+        )
+        where = "основной сервис" if on_main else "запасной сервис"
+        print(f"Сводку пишет {settings.news_model} ({where})")
         started = time.monotonic()
         try:
             digest = await builder.build(posts, titles)
@@ -143,6 +169,11 @@ async def run(references: list[str], hours: float, publish: bool) -> int:
             f"Постов {len(posts)} → сюжетов {len(digest.stories)}; склеено из нескольких постов "
             f"{len(merged)}, из них из разных каналов {len(across)}; постов без сюжета "
             f"(реклама, шутки) {len(posts) - len(used)}"
+            + (
+                f"; модель отказалась читать постов: {digest.skipped} (фильтр содержания)"
+                if digest.skipped
+                else ""
+            )
         )
 
         article = compose_article(
