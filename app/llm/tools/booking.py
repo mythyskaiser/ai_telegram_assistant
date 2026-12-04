@@ -30,7 +30,9 @@ from app.yclients import (
     Slot,
     YclientsClient,
     YclientsError,
+    city_name,
     mask_phone,
+    match_salons,
     parse_link,
 )
 
@@ -92,26 +94,73 @@ class FindSalonArgs(ToolArgs):
     name: str | None = Field(
         default=None,
         max_length=120,
-        description="Название или адрес салона, если ссылки нет: ищется среди уже известных.",
+        description="Название салона, если ссылки нет: как его назвал пользователь, без слов "
+        "«салон», «барбершоп» от себя. Ищется среди уже известных, затем в справочнике YCLIENTS.",
     )
+    city: str | None = Field(
+        default=None,
+        max_length=80,
+        description="Город салона, только если пользователь его назвал. Иначе поиск идёт в "
+        "городе из его настроек.",
+    )
+
+
+async def _search_city(ctx: ToolContext, name: str, city: str | None) -> dict[str, Any]:
+    """Ищет салон по названию в справочнике YCLIENTS — в названном городе или в городе человека."""
+    client = _client(ctx)
+    town = " ".join((city or ctx.user.city or "").split())
+    if not town:
+        raise AssistantError(
+            "неизвестно, в каком городе искать салон: спроси город или ссылку на онлайн-запись"
+        )
+    city_id = await client.city_id(town)
+    if city_id is None:
+        raise AssistantError(f"города «{town}» в справочнике YCLIENTS нет. {HOW_TO_FIND}")
+    salons = await client.city_salons(city_id)
+    if salons is None:
+        raise AssistantError(
+            f"в городе {town} слишком много салонов, чтобы искать по названию. {HOW_TO_FIND}"
+        )
+    found = match_salons(salons, name, MAX_SHOWN)
+    if not found:
+        raise AssistantError(
+            f"в городе {town} не нашлось салона «{name}» среди тех, что ведут запись через "
+            f"YCLIENTS. {HOW_TO_FIND}"
+        )
+    if len(found) > 1:
+        return {
+            "status": "choose",
+            "salons": [_salon_dict(salon) for salon in found],
+            "note": "Подходит несколько салонов. Назови их с адресами, спроси, какой нужен, и "
+            "вызови find_salon с его salon_id.",
+        }
+    salon = await client.salon(found[0].id)
+    await booking.remember_salon(ctx.session, ctx.user.id, salon)
+    return {"status": "found", "salon": _salon_dict(salon)}
 
 
 @registry.tool(
     "find_salon",
     """Находит салон для записи и запоминает его. По ссылке на онлайн-запись YCLIENTS — любой
-    салон; по названию или адресу — только среди тех, что пользователь уже называл (они есть
-    в разделе «Контекст»). Без параметров — список известных салонов.""",
+    салон. По названию — сначала среди тех, что пользователь уже называл (они есть в разделе
+    «Контекст»), затем в справочнике YCLIENTS по городу: так находятся салоны небольших и
+    средних городов, в городах-миллионниках нужна ссылка. Без параметров — список известных
+    салонов.""",
 )
 async def find_salon(ctx: ToolContext, args: FindSalonArgs) -> dict[str, Any]:
     if args.salon_id is None and args.link is None:
         saved = await booking.salons(ctx.session, ctx.user.id)
         if args.name:
             found = await booking.find_saved(ctx.session, ctx.user.id, args.name)
+            if args.city:
+                # Город назван явно: известный салон из другого города не подходит.
+                town = city_name(args.city)
+                found = [s for s in found if town in city_name(s.address or "")]
             if len(found) == 1:
                 return {"status": "found", "salon": _saved_dict(found[0])}
             if found:
                 return {"status": "choose", "salons": [_saved_dict(s) for s in found]}
-            raise AssistantError(f"такого салона среди известных нет. {HOW_TO_FIND}")
+            return await _search_city(ctx, args.name, args.city)
         return {"status": "known", "salons": [_saved_dict(s) for s in saved], "note": HOW_TO_FIND}
     client = _client(ctx)
     company_id = args.salon_id

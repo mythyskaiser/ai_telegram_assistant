@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy import select
 
 from app import features
+from app import yclients as yclients_api
 from app.bot import booking as booking_view
 from app.bot import screens
 from app.bot.handlers import booking as booking_handlers
@@ -22,10 +23,12 @@ from app.services.booking import BookingError
 from app.timeutils import UTC, get_tz, utcnow
 from app.yclients import (
     LinkRef,
+    Salon,
     Service,
     YclientsClient,
     YclientsError,
     mask_phone,
+    match_salons,
     normalize_phone,
     parse_link,
 )
@@ -401,6 +404,89 @@ async def test_slots_help_to_choose(
     assert [s.company_id for s in await rows(deps, SavedSalon)] == [SALON, 900]
 
 
+def test_salon_names_are_matched_the_way_people_say_them() -> None:
+    def named(*titles: str) -> list[Salon]:
+        return [Salon(id=number, title=title) for number, title in enumerate(titles, start=1)]
+
+    city = named("Kedr-Barber", "Барбершоп «Топор»", "Аура", "Аура эстетики", "NORDWIND Якутск")
+
+    def found(name: str) -> list[str]:
+        return [salon.title for salon in match_salons(city, name)]
+
+    # Регистр, кавычки и «ё» не мешают; латиница и кириллица — одно и то же название.
+    assert found("топор") == ["Барбершоп «Топор»"] and found("Кедр-барбер") == ["Kedr-Barber"]
+    # Слова «салон», «барбершоп», которые человек добавил от себя, не мешают найти салон.
+    assert found("барбершоп Kedr Barber") == ["Kedr-Barber"]
+    assert found("салон красоты Топор") == ["Барбершоп «Топор»"]
+    # Точное совпадение вытесняет похожие; без него показываются все подходящие.
+    assert found("аура") == ["Аура"] and found("ауры") == []
+    # Название на слух: «нордвинд» вместо NORDWIND — похожее находится.
+    assert found("нордвинд якутск") == ["NORDWIND Якутск"] and found("nordwind") == [
+        "NORDWIND Якутск"
+    ]
+    assert found("эстетики") == ["Аура эстетики"]
+    assert found("") == [] and found("такого нет") == []
+    assert len(match_salons(named(*[f"Сеть {n}" for n in range(30)]), "сеть", limit=5)) == 5
+
+
+async def test_salon_is_found_by_name_in_the_city_directory(
+    deps: Deps, tg: UpdateFactory, llm: FakeLLM, yclients: FakeYclients, shop: Shop,
+    enabled: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    async def find(**args: Any) -> dict[str, Any]:
+        llm.call(("find_salon", args)).say("Вот.")
+        await tg.text("найди салон")
+        return llm.tool_results()[-1]
+
+    def listings() -> int:
+        return yclients.city_listings
+
+    yclients.add_salon(801, "Kedr-Barber", "пр. Ленина, 10", city="Якутск")
+    yclients.add_salon(802, "Аура", "ул. Кирова, 3", city="Якутск")
+    yclients.add_salon(803, "Аура эстетики", "ул. Лермонтова, 7", city="Якутск")
+    await change_user(deps, city="Якутск")
+
+    # Салон находится по названию в городе человека — без ссылки — и запоминается.
+    result = await find(name="кедр-барбер")
+    assert result == {
+        "status": "found",
+        "salon": {"salon_id": 801, "title": "Kedr-Barber", "address": "Якутск, пр. Ленина, 10",
+                  "phone": "+7 495 000-00-00"},
+    }  # fmt: skip
+    assert [s.company_id for s in await rows(deps, SavedSalon)] == [801]
+    # Список салонов города читается один раз: второй поиск к сервису за ним не ходит.
+    assert listings() == 1
+    # Подходит несколько — выбирает человек, и ничего не запоминается, пока он не выбрал.
+    several = await find(name="аура эст")
+    assert several["status"] == "found" and several["salon"]["salon_id"] == 803
+    yclients.add_salon(804, "Топор на Кирова", "ул. Кирова, 9", city="Якутск")
+    yclients.add_salon(805, "Топор на Ленина", "пр. Ленина, 1", city="Якутск")
+    deps.salons._directory.clear()
+    choice = await find(name="Топор")
+    assert choice["status"] == "choose" and "salon_id" in choice["note"]
+    assert [s["salon_id"] for s in choice["salons"]] == [804, 805]
+    assert (await find(salon_id=805))["salon"]["title"] == "Топор на Ленина"
+    assert [s.company_id for s in await rows(deps, SavedSalon)] == [801, 803, 805]
+    assert listings() == 2
+
+    # Город можно назвать в просьбе: московский салон находится, хотя человек из Якутска.
+    assert (await find(name="топор", city="г. Москва"))["salon"]["salon_id"] == SALON
+    # Понятные отказы: нет такого салона, нет такого города.
+    assert "не нашлось салона «Лотос»" in (await find(name="Лотос"))["error"]
+    assert "n12345.yclients.com" in llm.tool_results()[-1]["error"]
+    assert (
+        "города «Нарния» в справочнике YCLIENTS нет"
+        in (await find(name="топор", city="Нарния"))["error"]
+    )
+    # Большой город целиком бот не читает: там по-прежнему нужна ссылка.
+    monkeypatch.setattr(yclients_api, "CITY_PAGE", 2)
+    monkeypatch.setattr(yclients_api, "CITY_PAGES", 2)
+    deps.salons._directory.clear()
+    before = listings()
+    assert "слишком много салонов" in (await find(name="лотос"))["error"]
+    assert listings() - before == 2
+
+
 async def test_salons_are_found_by_link_name_and_branch(
     deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, llm: FakeLLM, yclients: FakeYclients,
     shop: Shop, enabled: None,
@@ -412,7 +498,8 @@ async def test_salons_are_found_by_link_name_and_branch(
 
     assert "не ссылка" in (await find(link="https://example.com/salon"))["error"]
     assert (await find())["salons"] == []
-    assert "среди известных нет" in (await find(name="топор"))["error"]
+    # Город человека неизвестен, а ссылки нет: искать по названию негде.
+    assert "в каком городе искать" in (await find(name="топор"))["error"]
     # Ссылка только с номером формы: филиал узнаётся у сервиса.
     assert (await find(link=f"n{FORM}.yclients.com"))["salon"]["salon_id"] == SALON
     assert labels(telegram.of("SendMessage")[-1]) == ["💈 Мои записи"]

@@ -27,10 +27,15 @@ def _ok(data: Any, status: int = 200) -> httpx.Response:
     return httpx.Response(status, json={"success": True, "data": data, "meta": []})
 
 
+# Города справочника: название → номер, как их отдаёт настоящий сервис.
+CITIES = {"Москва": 2, "Якутск": 303}
+
+
 class FakeYclients:
     def __init__(self) -> None:
         self.token = TOKEN
         self.requests: list[tuple[str, str, dict[str, Any]]] = []  # метод, путь, тело
+        self.city_listings = 0  # сколько раз запрошен список салонов города
         self.salons: dict[int, dict[str, Any]] = {}
         self.forms: dict[int, dict[str, int]] = {}
         self.services: dict[int, list[dict[str, Any]]] = {}
@@ -155,12 +160,25 @@ class FakeYclients:
         if head == "bookform":
             form = self.forms.get(int(parts[1]))
             return _ok({**form, "phone_confirmation": False}) if form else _fail(404, "Не найдено")
+        if head == "cities":
+            return _ok(
+                [
+                    {"id": number, "country_id": 1, "title": title}
+                    for title, number in CITIES.items()
+                ]
+            )
         if head == "companies":
             found = list(self.salons.values())
             if params.get("id"):
                 found = [s for s in found if s["id"] == int(params["id"])]
             if params.get("group_id"):
                 found = [s for s in found if s["group_id"] == int(params["group_id"])]
+            if params.get("city_id"):
+                # Список салонов города — постранично, как у настоящего сервиса.
+                self.city_listings += 1
+                found = [s for s in found if CITIES.get(s["city"]) == int(params["city_id"])]
+                count, page = int(params.get("count", 20)), int(params.get("page", 1))
+                found = found[(page - 1) * count : page * count]
             return _ok([{k: v for k, v in salon.items() if k != "group_id"} for salon in found])
         if head == "company":
             if self.card_closed:

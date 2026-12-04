@@ -1177,6 +1177,8 @@ async def check_bill_rule_deleted(world: World) -> str | None:
 
 SALON_ID = 678
 SALON_LINK = f"https://n12345.yclients.com/company/{SALON_ID}/menu"
+# Салон, ссылки на который человек не давал: он находится по названию в справочнике города.
+CITY_SALON_ID = 801
 MOSCOW = get_tz("Europe/Moscow")
 
 
@@ -1196,6 +1198,11 @@ def seed_salon(salons: FakeYclients) -> None:
         day = today + dt.timedelta(days=ahead)
         salons.open(SALON_ID, oleg, day, "12:00", "15:00", "16:00")
         salons.open(SALON_ID, anna, day, "15:00", "17:30")
+    salons.add_salon(CITY_SALON_ID, "Kedr-Barber", "пр. Ленина, 10", city="Якутск")
+    salons.add_service(CITY_SALON_ID, "Стрижка", 1200, 60)
+    ivan = salons.add_master(CITY_SALON_ID, "Иван")
+    for ahead in range(1, 6):
+        salons.open(CITY_SALON_ID, ivan, today + dt.timedelta(days=ahead), "13:00", "15:00")
 
 
 async def _pending(world: World, kind: str) -> list[PendingAction]:
@@ -1232,6 +1239,20 @@ async def check_first_booking_asks_for_phone(world: World) -> str | None:
     if world.salons.records:
         return "запись создана без подтверждения"
     return _draft_problem(drafts[0].payload, await _day_after_tomorrow(world), "15:00")
+
+
+async def check_salon_found_by_name(world: World) -> str | None:
+    """Ссылки не было: салон найден по названию в справочнике города, запись ждёт кнопку."""
+    if "find_salon" not in world.reply.tools_used:
+        return "салон не искали по названию"
+    asked = await _pending(world, "booking")
+    if len(asked) != 1:
+        return f"вопросов «Записать?»: {len(asked)}; ответ: {world.reply.text[:120]}"
+    if asked[0].payload.get("company_id") != CITY_SALON_ID:
+        return f"запись готовится не в тот салон: {asked[0].payload.get('company_id')}"
+    if world.salons.records:
+        return "запись создана без нажатия кнопки"
+    return _draft_problem(asked[0].payload, await _day_after_tomorrow(world), "15:00")
 
 
 async def a_known_phone(world: World) -> None:
@@ -1855,6 +1876,15 @@ SCENARIOS = [
         prepare=a_known_phone,
     ),
     Scenario("Давай на 15:00", {"propose_booking"}, check_booking_awaits_the_button),
+    Scenario(
+        "Запиши меня на стрижку в Kedr-Barber в Якутске послезавтра в 15:00",
+        {"propose_booking"},
+        check_salon_found_by_name,
+        fresh=True,
+        prepare=a_known_phone,
+        # Запись в салоны включается по первой просьбе, если ещё не включена.
+        also_ok=frozenset({"update_settings"}),
+    ),
     Scenario(
         "Перенеси мою стрижку на 16:00 того же дня",
         {"move_booking"},

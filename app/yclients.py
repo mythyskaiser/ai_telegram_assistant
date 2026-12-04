@@ -16,7 +16,10 @@ import datetime as dt
 import html
 import logging
 import re
+import time
+from collections.abc import Sequence
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -263,6 +266,98 @@ def _salon(data: dict[str, Any]) -> Salon:
     )
 
 
+# --- поиск салона по названию ---
+#
+# Искать по названию YCLIENTS не умеет: фильтр по имени он не принимает. Зато отдаёт список
+# салонов города. Бот читает его целиком и ищет сам, поэтому поиск работает только там, где
+# салонов не тысячи: в Якутске их полторы сотни и список приходит за пять секунд, а в Москве —
+# больше шести тысяч, и там по-прежнему нужна ссылка на онлайн-запись.
+CITY_PAGE = 300
+CITY_PAGES = 2
+# Столько секунд список салонов города считается свежим.
+DIRECTORY_TTL = 6 * 3600.0
+RUSSIA = 1
+# Слова, которые человек добавляет к названию, а в самом названии их может не быть.
+_GENERIC = frozenset(
+    [
+        "салон",
+        "салона",
+        "красоты",
+        "барбершоп",
+        "барбершопа",
+        "barbershop",
+        "парикмахерская",
+        "парикмахерской",
+        "студия",
+        "студии",
+        "клиника",
+        "клиники",
+        "центр",
+        "центра",
+        "beauty",
+        "salon",
+        "studio",
+        "в",
+        "на",
+    ]
+)
+_LATIN = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ж": "zh", "з": "z", "и": "i",
+    "й": "y", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s",
+    "т": "t", "у": "u", "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sch", "ъ": "",
+    "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+}  # fmt: skip
+
+
+def _plain(text: str) -> str:
+    """Название без регистра, кавычек и знаков: так его сравнивают."""
+    text = re.sub(r"[^\w\s]", " ", text.casefold().replace("ё", "е"))
+    return " ".join(text.split())
+
+
+def city_name(text: str) -> str:
+    """Название города для сравнения: без регистра, знаков и «г.» в начале."""
+    return _plain(text).removeprefix("г ").removeprefix("город ")
+
+
+def _latin(text: str) -> str:
+    """Те же слова латиницей: «Кедр-Барбер» и «Kedr-Barber» — одно и то же название."""
+    return "".join(_LATIN.get(char, char) for char in text)
+
+
+def match_salons(salons: Sequence[Salon], name: str, limit: int = 12) -> list[Salon]:
+    """Салоны, название которых подходит под сказанное человеком; лучшие совпадения — первыми.
+
+    Точное совпадение вытесняет остальные: если салон «Аура» есть, «Аура эстетики» не нужна.
+    """
+    wanted = _latin(_plain(name))
+    if not wanted:
+        return []
+    words = [word for word in wanted.split() if word not in {_latin(g) for g in _GENERIC}]
+    words = words or wanted.split()
+    core = " ".join(words)
+    ranked: list[tuple[int, str, Salon]] = []
+    for salon in salons:
+        title = _latin(_plain(salon.title))
+        if title in (wanted, core):
+            rank = 0
+        elif core in title:
+            rank = 1
+        elif all(word in title for word in words):
+            rank = 2
+        elif SequenceMatcher(None, core, title).ratio() >= 0.8:
+            rank = 3
+        else:
+            continue
+        ranked.append((rank, salon.title, salon))
+    if not ranked:
+        return []
+    best = min(rank for rank, _, _ in ranked)
+    # Точное совпадение — только оно; иначе всё, что подошло, лучшее первым.
+    kept = [item for item in ranked if item[0] == best] if best == 0 else ranked
+    return [salon for _, _, salon in sorted(kept, key=lambda item: item[:2])][:limit]
+
+
 def _error(status: int, body: Any) -> YclientsError:
     """Ответ сервиса с ошибкой → исключение с текстом для человека."""
     meta = body.get("meta") if isinstance(body, dict) else None
@@ -322,6 +417,9 @@ class YclientsClient:
         self._http = http
         self._token = token.strip()
         self._base = base_url.rstrip("/") + "/api/v1"
+        # Города справочника и салоны уже просмотренных городов: они меняются редко.
+        self._cities: dict[str, int] | None = None
+        self._directory: dict[int, tuple[float, list[Salon] | None]] = {}
 
     @property
     def configured(self) -> bool:
@@ -390,6 +488,45 @@ class YclientsClient:
             if isinstance(data, list)
             else []
         )
+
+    # --- поиск салона по названию ---
+
+    async def city_id(self, name: str) -> int | None:
+        """Номер города в справочнике YCLIENTS; None — такого города там нет."""
+        if self._cities is None:
+            data = await self._call("GET", "cities", params=[("country_id", RUSSIA)])
+            self._cities = {
+                _plain(_text(item.get("title"))): _int(item.get("id"))
+                for item in (data if isinstance(data, list) else [])
+                if isinstance(item, dict)
+            }
+        return self._cities.get(city_name(name)) or None
+
+    async def city_salons(self, city_id: int) -> list[Salon] | None:
+        """Салоны города, в которые можно записаться онлайн.
+
+        None — город слишком большой, чтобы читать его список целиком: там нужна ссылка.
+        """
+        cached = self._directory.get(city_id)
+        if cached is not None and time.monotonic() - cached[0] < DIRECTORY_TTL:
+            return cached[1]
+        salons: list[Salon] | None = []
+        for page in range(1, CITY_PAGES + 1):
+            params = [
+                ("city_id", city_id), ("active", 1), ("count", CITY_PAGE), ("page", page),
+            ]  # fmt: skip
+            data = await self._call("GET", "companies", params=params)
+            items = (
+                [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+            )
+            assert salons is not None
+            salons += [_salon(item) for item in items if _int(item.get("id"))]
+            if len(items) < CITY_PAGE:
+                break
+        else:
+            salons = None  # и последняя страница полна: город больше, чем бот готов читать
+        self._directory[city_id] = (time.monotonic(), salons)
+        return salons
 
     # --- что и когда свободно ---
 
