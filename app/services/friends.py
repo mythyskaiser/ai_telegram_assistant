@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 import secrets
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -24,6 +25,22 @@ from app.google.calendar import CalendarEvent
 from app.services.lists import normalize
 from app.services.users import quiet_interval, tz_of
 from app.timeutils import UTC, parse_hhmm, utcnow
+
+# Просьба добавить друга или найти общее время: по ней «Друзья» включаются сами (см.
+# Agent.run). «День рождения друга» и «позвони другу» сюда не попадают.
+_ASK = re.compile(
+    r"\b(?:добав|приглас|позов|позва|завед)\w*[^.?!\n]{0,25}"
+    r"(?:\bдруг(?:а|у)?\b|\bдрузей\b|\bподруг\w*|\bв друзья\b)"
+    r"|\b(?:мы|нам)\s+с\s+\w+[^.?!\n]{0,30}\bсвободн"
+)
+_NOT_ABOUT_FRIENDS = re.compile(r"день рождения|\bдр\b|годовщин|в покупки|в дела|в календар")
+
+
+def is_request(text: str) -> bool:
+    """Похоже ли сообщение на просьбу добавить друга или найти с ним общее время."""
+    said = text.casefold().replace("ё", "е")
+    return bool(_ASK.search(said)) and not _NOT_ABOUT_FRIENDS.search(said)
+
 
 INVITE_TTL = dt.timedelta(days=7)
 PROPOSAL_TTL = dt.timedelta(hours=48)

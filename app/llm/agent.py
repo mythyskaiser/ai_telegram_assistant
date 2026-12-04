@@ -232,6 +232,20 @@ class Agent:
             allowed -= PLACES_TOOLS
         return allowed
 
+    def _asked_to_enable(self, user: User, text: str) -> list[str]:
+        """Функции «по желанию», которые человек ещё не включал, а этой просьбой попросил."""
+        never = features.not_enabled(user)
+        asked = []
+        # Записать в салон бот может, только если у него есть ключ сервиса записи.
+        can_book = self._salons is not None and self._salons.configured
+        if "booking" in never and can_book and booking.is_request(text):
+            asked.append("booking")
+        if "calories" in never and nutrition.is_request(text):
+            asked.append("calories")
+        if "friends" in never and friends.is_request(text):
+            asked.append("friends")
+        return asked
+
     async def run(
         self,
         session: AsyncSession,
@@ -243,16 +257,13 @@ class Agent:
 
         `attachments` — присланные вместе с репликой фото и документы.
         """
-        if (
-            self._salons is not None
-            and self._salons.configured
-            and "booking" in features.not_enabled(user)
-            and booking.is_request(text)
-        ):
-            # Просьба записать в салон — это и есть согласие включить запись (правило 20).
-            # Модели попроще этот шаг пропускают и вместо записи ищут салон в интернете,
-            # поэтому функцию включает код: инструменты записи есть у модели с первого шага.
-            await freezing.apply(session, user, unfreeze=["booking"])
+        asked = self._asked_to_enable(user, text)
+        if asked:
+            # Просьба, для которой нужна функция «по желанию», — это и есть согласие её
+            # включить (правило 20). Модели попроще этот шаг пропускают — вместо записи в
+            # салон ищут его в интернете, — поэтому функцию включает код: её инструменты есть
+            # у модели с первого шага, и новому человеку ничего включать не нужно.
+            await freezing.apply(session, user, unfreeze=asked)
         ctx = ToolContext(
             session=session,
             user=user,
@@ -280,6 +291,10 @@ class Agent:
             bookings=await booking.upcoming(session, user.id),
             weight_kg=await self._last_weight(session, user),
         )
+        if asked:
+            # Модель видит функцию уже включённой и иначе ответила бы «она у тебя уже есть».
+            titles = ", ".join(f"«{features.BY_KEY[key].title}»" for key in asked)
+            context += f"\nТолько что, по этой просьбе, включено: {titles}."
         past = await history.load(
             session,
             user.id,

@@ -152,10 +152,10 @@ async def test_friendship_needs_a_link_and_the_other_persons_consent(
     # Функция выключена, пока человек о ней не попросит.
     await tg.text("/friends")
     assert telegram.last_text == "🤝 Функция «Друзья и общее время» пока выключена. Включить?"
-    llm.call(("update_settings", {"unfreeze": ["friends"]}))
+    # Просьба добавить друга включает её сама: инструменты есть у модели с первого шага.
     llm.call(("invite_friend", {})).say("Перешли ссылку другу.")
     await tg.text("хочу добавить Машу в друзья")
-    assert "invite_friend" not in tool_names(llm, 0) and "invite_friend" in tool_names(llm, 1)
+    assert "invite_friend" in tool_names(llm, 0)
     link_message = telegram.last_text
     assert link_message.startswith(
         "🤝 Перешли это приглашение другу:\nhttps://t.me/test_bot?start="

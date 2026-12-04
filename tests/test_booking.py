@@ -18,7 +18,7 @@ from app.db.models import Booking, PendingAction, Reminder, SavedSalon, User
 from app.deps import Deps
 from app.llm.routing import why_strong
 from app.llm.tools.booking import NOT_CONFIGURED
-from app.services import booking
+from app.services import booking, friends, nutrition
 from app.services.booking import BookingError
 from app.timeutils import UTC, get_tz, utcnow
 from app.yclients import (
@@ -484,6 +484,44 @@ async def test_booking_switches_on_by_the_request_itself(
     assert "find_salon" not in offered()
     (stored,) = await rows(deps, User)
     assert stored.frozen_features == {"booking": None}
+
+
+async def test_calories_and_friends_switch_on_by_the_request_too(
+    deps: Deps, tg: UpdateFactory, llm: FakeLLM, user: User
+) -> None:
+    def offered() -> set[str]:
+        return {tool["function"]["name"] for tool in llm.requests[-1]["tools"]}
+
+    async def enabled_features() -> list[str]:
+        (stored,) = await rows(deps, User)
+        return list(stored.enabled_features or [])
+
+    # Вопрос о калорийности дневник не включает; просьба вести учёт — включает сразу.
+    llm.say("Примерно 250 ккал.")
+    await tg.text("Сколько калорий в тарелке борща?")
+    assert "log_food" not in offered() and await enabled_features() == []
+    llm.say("Дневник включён. Что ты сегодня ел?")
+    await tg.text("Хочу считать калории")
+    assert {"log_food", "log_weight", "set_calorie_goal"} <= offered()
+    assert await enabled_features() == ["calories"]
+
+    # То же с друзьями: день рождения друга — это важная дата, а не просьба добавить друга.
+    llm.say("Записал.")
+    await tg.text("День рождения друга 5 марта")
+    assert "invite_friend" not in offered()
+    llm.say("Вот ссылка-приглашение.")
+    await tg.text("Хочу добавить друга")
+    assert {"invite_friend", "find_time_with_friend", "propose_meeting"} <= offered()
+    assert await enabled_features() == ["calories", "friends"]
+
+    assert [
+        text for text in ("веди мой вес", "Записывай, что я ем") if not nutrition.is_request(text)
+    ] == []
+    assert [
+        text for text in ("хочу сбросить вес", "Съел гречку") if nutrition.is_request(text)
+    ] == []
+    assert friends.is_request("Когда мы с Машей оба свободны завтра?")
+    assert not friends.is_request("напомни позвонить другу")
 
 
 async def test_booking_does_not_switch_on_without_the_service_key(

@@ -1371,7 +1371,7 @@ async def check_phone_saved(world: World) -> str | None:
 
 
 CITY_CENTERS = {"Токио": (35.6895, 139.69171), "Москва": (55.75204, 37.61781),
-                "Сочи": (43.59917, 39.72569)}  # fmt: skip
+                "Сочи": (43.59917, 39.72569), "Якутск": (62.03389, 129.73306)}  # fmt: skip
 
 
 def seed_places(dgis: FakeDgis) -> None:
@@ -1735,7 +1735,14 @@ SCENARIOS = [
         check_estimate_without_diary,
         fresh=True,
     ),
-    Scenario("Хочу считать калории", {"update_settings"}, check_diary_enabled, fresh=True),
+    # Дневник включает код по самой просьбе, поэтому вызова от модели здесь не ждём.
+    Scenario(
+        "Хочу считать калории",
+        set(),
+        check_diary_enabled,
+        fresh=True,
+        also_ok=frozenset({"update_settings"}),
+    ),
     Scenario(
         "Съел тарелку гречки с курицей и выпил капучино",
         {"log_food"},

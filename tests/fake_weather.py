@@ -30,6 +30,8 @@ PLACES: dict[str, dict[str, Any]] = {
                "timezone": "Europe/Moscow", "country": "Россия"},
     "сочи": {"name": "Сочи", "latitude": 43.59917, "longitude": 39.72569,
              "timezone": "Europe/Moscow", "country": "Россия"},
+    "якутск": {"name": "Якутск", "latitude": 62.03389, "longitude": 129.73306,
+               "timezone": "Asia/Yakutsk", "country": "Россия"},
 }  # fmt: skip
 
 # Погода по дням начиная с сегодняшнего: код ВМО, минимум, максимум, осадки %, ветер км/ч.

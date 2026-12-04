@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal
@@ -16,6 +17,23 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import FoodEntry, User, WeightEntry
+
+# Просьба вести дневник калорий или вес: по ней дневник включается сам (см. Agent.run).
+# Вопрос о калорийности блюда («сколько калорий в борще?») сюда не попадает.
+_KEEP = re.compile(
+    r"\b(?:хочу|давай|начни|начнем|буду|помоги|можешь|нужно|надо)\b[^.?!\n]{0,40}"
+    r"\b(?:счита|вести|учитыва|следи|записыва|контролир)\w*[^.?!\n]{0,30}"
+    r"(?:калори|\bвес(?:ом|а|у)?\b|питани|рацион|что я ем)"
+    r"|\b(?:считай|записывай|веди|учитывай|включи|заведи)\b[^.?!\n]{0,30}"
+    r"(?:калори|что я ем|\bвес\b|питани)"
+    r"|\b(?:запиши|запомни)\b[^.?!\n]{0,12}\bвес\b"
+)
+
+
+def is_request(text: str) -> bool:
+    """Похоже ли сообщение на просьбу вести учёт калорий или веса."""
+    return bool(_KEEP.search(text.casefold().replace("ё", "е")))
+
 
 MAX_ITEM_KCAL = 6000
 MAX_ENTRIES_PER_DAY = 40
