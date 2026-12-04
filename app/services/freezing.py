@@ -6,6 +6,7 @@ import datetime as dt
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import features
@@ -61,3 +62,41 @@ async def apply(
         user.mail_alert_cursor = now
     await session.flush()
     return outcome
+
+
+@dataclass
+class Opened:
+    """Итог разового включения функций у всех, кто уже есть в базе: только счётчики."""
+
+    people: int = 0
+    # Кому включены функции «по желанию», которых у человека раньше не было.
+    enabled: int = 0
+    # У кого сняты заморозки, которые человек поставил сам.
+    unfrozen: int = 0
+    # У кого такие заморозки оставлены как есть.
+    left_frozen: int = 0
+
+
+async def open_for_everyone(session: AsyncSession, *, unfreeze_too: bool = False) -> Opened:
+    """Включает функции «по желанию» у всех, кто уже есть в базе.
+
+    Заморозка — решение самого человека, поэтому она остаётся, пока не передан `unfreeze_too`:
+    иначе бот снова стал бы присылать то, от чего человек отказался. Повторный вызов ничего
+    не меняет.
+    """
+    now = utcnow()
+    result = Opened()
+    for user in (await session.scalars(select(User).order_by(User.id))).all():
+        result.people += 1
+        own = features.frozen_by_person(user, now)
+        optional = features.not_enabled(user) - own
+        keys = optional | own if unfreeze_too else optional
+        if optional:
+            result.enabled += 1
+        if own and unfreeze_too:
+            result.unfrozen += 1
+        elif own:
+            result.left_frozen += 1
+        if keys:
+            await apply(session, user, unfreeze=sorted(keys))
+    return result

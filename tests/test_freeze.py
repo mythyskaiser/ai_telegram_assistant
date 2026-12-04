@@ -7,7 +7,7 @@ from typing import Any, get_args
 
 from sqlalchemy import select
 
-from app import features
+from app import features, open_features
 from app.bot.keyboards import (
     BTN_HABITS,
     BTN_NEWS,
@@ -18,12 +18,13 @@ from app.bot.keyboards import (
     HabitCb,
 )
 from app.bot.sending import MENU_UPDATED
+from app.config import Settings
 from app.db.models import MailContact, NewsChannel, PendingAction, Reminder, User
 from app.deps import Deps
 from app.llm.prompts import MEMORY_FROZEN
 from app.llm.tools.settings import FeatureKey
 from app.scheduler import jobs
-from app.services import contacts, facts, habits, lists, reminders
+from app.services import contacts, facts, freezing, habits, lists, reminders
 from app.services.users import now_for
 from app.timeutils import MONTHS_GEN, utcnow
 from tests.conftest import DEFAULT_FEATURES, USER_ID, FakeLLM, FakeTelegram, UpdateFactory
@@ -537,3 +538,83 @@ async def test_frozen_screen_is_not_sent_by_request(
     refusal = telegram.of("SendMessage")[-1]
     assert refusal.text == "❄️ Функция «Покупки» заморожена. Данные на месте."
     assert buttons(refusal)[0].callback_data == click("shopping", "on")
+
+
+# --- разовое включение всех функций у тех, кто уже есть в базе ---
+
+OPTIONAL = {feature.key for feature in features.FEATURES if feature.opt_in}
+NEIGHBOUR_ID = USER_ID + 1
+
+
+async def add_neighbour(deps: Deps) -> None:
+    async with deps.db.session() as session:
+        session.add(User(id=NEIGHBOUR_ID, first_name="Мария", timezone="Europe/Moscow"))
+        await session.commit()
+
+
+async def active_of(deps: Deps, user_id: int) -> set[str]:
+    async with deps.db.session() as session:
+        person = await session.get(User, user_id)
+        assert person is not None
+        return features.active_keys(person, utcnow())
+
+
+async def test_everything_opens_for_people_already_in_the_base(deps: Deps, user: User) -> None:
+    await add_neighbour(deps)
+    await set_frozen(deps, "mail", "calories")  # человек сам отказался от почты и калорий
+
+    async with deps.db.session() as session:
+        result = await freezing.open_for_everyone(session)
+        await session.commit()
+
+    assert (result.people, result.enabled, result.left_frozen, result.unfrozen) == (2, 2, 1, 0)
+    assert await active_of(deps, NEIGHBOUR_ID) == set(features.BY_KEY)
+    mine = await active_of(deps, USER_ID)
+    assert {"friends", "booking"} <= mine
+    # Его собственный выбор не тронут: почта, зависящие от неё отправители и калории стоят.
+    assert set(features.BY_KEY) - mine == {"mail", "contacts", "calories"}
+
+    async with deps.db.session() as session:
+        again = await freezing.open_for_everyone(session)
+        await session.commit()
+    assert (again.people, again.enabled, again.left_frozen) == (2, 0, 1)
+
+
+async def test_frozen_features_open_only_when_asked_to(deps: Deps, user: User) -> None:
+    await set_frozen(deps, "mail", "calories")
+    before = utcnow()
+
+    async with deps.db.session() as session:
+        result = await freezing.open_for_everyone(session, unfreeze_too=True)
+        await session.commit()
+
+    assert (result.people, result.enabled, result.left_frozen, result.unfrozen) == (1, 1, 0, 1)
+    assert await active_of(deps, USER_ID) == set(features.BY_KEY)
+    # Письма, пришедшие за время заморозки, считаются пропущенными: бот не вывалит их разом.
+    person = await stored_user(deps)
+    assert person.mail_alert_cursor is not None and person.mail_alert_cursor >= before
+
+
+async def test_command_for_the_server_reports_only_numbers(
+    deps: Deps, user: User, settings: Settings
+) -> None:
+    await add_neighbour(deps)
+    await set_frozen(deps, "news")
+
+    result = await open_features.run(settings.database_url)
+    text = open_features.report(result, unfreeze_too=False)
+
+    assert await active_of(deps, NEIGHBOUR_ID) == set(features.BY_KEY)
+    assert await active_of(deps, USER_ID) >= OPTIONAL
+    assert "Людей в базе: 2." in text
+    assert "включены: у 2." in text
+    assert "Сами заморозили часть функций: 1" in text and "--unfreeze" in text
+    assert "Иван" not in text and "Мария" not in text and str(USER_ID) not in text
+
+    result = await open_features.run(settings.database_url, unfreeze_too=True)
+    text = open_features.report(result, unfreeze_too=True)
+    assert "Заморозки сняты: у 1." in text
+    assert await active_of(deps, USER_ID) == set(features.BY_KEY)
+
+    result = await open_features.run(settings.database_url)
+    assert "теперь у всех включено всё" in open_features.report(result, unfreeze_too=False)

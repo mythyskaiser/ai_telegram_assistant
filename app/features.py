@@ -226,13 +226,9 @@ def not_enabled(user: User) -> set[str]:
     return {feature.key for feature in FEATURES if feature.opt_in and feature.key not in enabled}
 
 
-def frozen_keys(user: User, now: dt.datetime) -> set[str]:
-    """Функции, которые сейчас выключены самим человеком.
-
-    Это замороженные им функции (заморозка «до даты» кончается без напоминаний) и функции
-    «по желанию», которые он ещё не включал.
-    """
-    frozen = not_enabled(user)
+def frozen_by_person(user: User, now: dt.datetime) -> set[str]:
+    """Функции, которые человек заморозил сам и срок заморозки которых ещё не вышел."""
+    frozen = set()
     for key, until in (user.frozen_features or {}).items():
         if key not in BY_KEY:
             continue
@@ -240,6 +236,15 @@ def frozen_keys(user: User, now: dt.datetime) -> set[str]:
             continue  # срок заморозки истёк
         frozen.add(key)
     return frozen
+
+
+def frozen_keys(user: User, now: dt.datetime) -> set[str]:
+    """Функции, которые сейчас выключены самим человеком.
+
+    Это замороженные им функции (заморозка «до даты» кончается без напоминаний) и функции
+    «по желанию», которые он ещё не включал.
+    """
+    return not_enabled(user) | frozen_by_person(user, now)
 
 
 def active_keys(user: User, now: dt.datetime) -> set[str]:
