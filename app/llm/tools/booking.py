@@ -34,6 +34,7 @@ from app.yclients import (
     mask_phone,
     match_salons,
     parse_link,
+    sound_alike,
 )
 
 NOT_CONFIGURED = (
@@ -121,8 +122,16 @@ async def _search_city(ctx: ToolContext, name: str, city: str | None) -> dict[st
         raise AssistantError(
             f"в городе {town} слишком много салонов, чтобы искать по названию. {HOW_TO_FIND}"
         )
-    found = match_salons(salons, name, MAX_SHOWN)
+    found = match_salons(salons, name, MAX_SHOWN, town=town)
     if not found:
+        similar = sound_alike(salons, name, town=town)
+        if similar:
+            return {
+                "status": "choose",
+                "salons": [_salon_dict(salon) for salon in similar],
+                "note": "Точного совпадения нет: это салоны с похожим на слух названием. "
+                "Спроси, этот ли салон нужен, и после согласия вызови find_salon с его salon_id.",
+            }
         raise AssistantError(
             f"в городе {town} не нашлось салона «{name}» среди тех, что ведут запись через "
             f"YCLIENTS. {HOW_TO_FIND}"

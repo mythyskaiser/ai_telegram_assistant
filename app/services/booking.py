@@ -17,6 +17,37 @@ from app.services.lists import matches_title, normalize
 from app.timeutils import MONTHS_GEN, WEEKDAYS_SHORT, utcnow
 from app.yclients import Salon, normalize_phone
 
+# Просьба о записи в салон узнаётся по словам: по ней запись включается сама, без шага модели
+# (см. Agent.run). Это только включает инструменты записи — что делать, решает модель.
+_ASK = r"запиш(?:и|ите|ешь|ете)(?:-ка)?|запис(?:ать|ывай|ывайте)"
+_FOR_ME = re.compile(rf"\b(?:{_ASK})[\s,]+(?:(?:пожалуйста|плиз|пж)[\s,]+)?(?:меня|нас)\b")
+_MYSELF = re.compile(r"\b(?:запис(?:аться|ался|алась|ываюсь)|запиш(?:усь|емся|ись|итесь))\b")
+_RECORD = re.compile(rf"\b(?:{_ASK}|запись|записи)\b")
+# «Запиши меня к врачу завтра в 15:00» — чаще событие в календаре, чем запись через сервис.
+_VISIT = re.compile(
+    r"\b(?:врач|доктор|стоматолог|терапевт|педиатр|поликлиник|больниц)\w*|\bприем(?:а|у|е|ом)?\b"
+)
+_SERVICE = re.compile(
+    r"стрижк|подстрич|постри[чг]|барбер|парикмахер|салон|маникюр|педикюр|массаж|косметолог|"
+    r"бров|ресниц|бород|окраш|покрас|эпиляц|депиляц|шугаринг|солярий|визаж|макияж|укладк|"
+    r"тату|пирсинг|ногт"
+)
+
+
+def is_request(text: str) -> bool:
+    """Похоже ли сообщение на просьбу записать человека в салон.
+
+    «Запиши меня…», «хочу записаться…» и любое «запиши/запись» рядом со стрижкой, маникюром,
+    барбершопом. «Запиши встречу», «запиши в покупки» и «запиши меня к врачу» сюда не попадают.
+    """
+    said = text.casefold().replace("ё", "е")
+    if _SERVICE.search(said):
+        return bool(_RECORD.search(said) or _FOR_ME.search(said) or _MYSELF.search(said))
+    if _VISIT.search(said):
+        return False
+    return bool(_FOR_ME.search(said) or _MYSELF.search(said))
+
+
 ACTIVE = "active"
 CANCELLED = "cancelled"
 

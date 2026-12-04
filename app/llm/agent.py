@@ -41,6 +41,7 @@ from app.services import (
     booking,
     contacts,
     facts,
+    freezing,
     friends,
     history,
     leisure,
@@ -242,6 +243,16 @@ class Agent:
 
         `attachments` — присланные вместе с репликой фото и документы.
         """
+        if (
+            self._salons is not None
+            and self._salons.configured
+            and "booking" in features.not_enabled(user)
+            and booking.is_request(text)
+        ):
+            # Просьба записать в салон — это и есть согласие включить запись (правило 20).
+            # Модели попроще этот шаг пропускают и вместо записи ищут салон в интернете,
+            # поэтому функцию включает код: инструменты записи есть у модели с первого шага.
+            await freezing.apply(session, user, unfreeze=["booking"])
         ctx = ToolContext(
             session=session,
             user=user,

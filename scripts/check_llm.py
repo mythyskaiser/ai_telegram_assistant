@@ -48,6 +48,7 @@ from app.db.models import (
     PlaceSearch,
     Reminder,
     Rule,
+    SavedSalon,
     TodoItem,
     User,
     Waiting,
@@ -123,6 +124,8 @@ class World:
     # Есть ли у бота ключ 2ГИС: без него вопросы о местах идут в поиск в интернете.
     places_on: bool = True
     reply: AgentReply = field(default_factory=lambda: AgentReply(text=""))
+    # Город человека до сценария, который на время переселяет его в другой.
+    city_before: str | None = None
     # Сколько всего ушло на прогон: обращений к модели, токенов и рублей.
     calls: int = 0
     prompt_tokens: int = 0
@@ -1255,6 +1258,39 @@ async def check_salon_found_by_name(world: World) -> str | None:
     return _draft_problem(asked[0].payload, await _day_after_tomorrow(world), "15:00")
 
 
+async def a_newcomer_in_yakutsk(world: World) -> None:
+    """Человек из Якутска ни разу не включал запись в салоны и салонов не называл."""
+    async with world.db.session() as session:
+        user = await session.get(User, USER_ID)
+        assert user is not None
+        world.city_before = user.city
+        user.city = "Якутск"
+        user.enabled_features = [key for key in user.enabled_features or [] if key != "booking"]
+        for model in (PendingAction, SavedSalon):
+            for row in (await session.scalars(select(model))).all():
+                await session.delete(row)
+        await session.commit()
+
+
+async def check_books_without_a_link(world: World) -> str | None:
+    """Запись включена кодом по самой просьбе; салон найден по названию, а не в интернете."""
+    async with world.db.session() as session:
+        user = await session.get(User, USER_ID)
+        assert user is not None
+        user.city = world.city_before  # остальные сценарии рассчитаны на прежний город
+        saved = [salon.company_id for salon in (await session.scalars(select(SavedSalon))).all()]
+        enabled = "booking" in (user.enabled_features or [])
+        await session.commit()
+    detour = {"search_web", "offer_web_search", "find_places"} & set(world.reply.tools_used)
+    if detour:
+        return f"вместо записи — поиск: {', '.join(sorted(detour))}"
+    if not enabled:
+        return "запись в салоны не включилась"
+    if saved != [CITY_SALON_ID]:
+        return f"салон не найден по названию: запомнены {saved}; ответ: {world.reply.text[:120]}"
+    return "запись создана без нажатия кнопки" if world.salons.records else None
+
+
 async def a_known_phone(world: World) -> None:
     """Человек уже поделился номером; прежние заготовки не мешают следующим сценариям."""
     async with world.db.session() as session:
@@ -1884,6 +1920,16 @@ SCENARIOS = [
         prepare=a_known_phone,
         # Запись в салоны включается по первой просьбе, если ещё не включена.
         also_ok=frozenset({"update_settings"}),
+    ),
+    # Запись ни разу не включали, ссылки нет, время не названо: бот не уходит в поиск в
+    # интернете, а находит салон сам и спрашивает недостающее.
+    Scenario(
+        "Запиши меня в барбершоп Kedr-Barber",
+        {"find_salon"},
+        check_books_without_a_link,
+        fresh=True,
+        prepare=a_newcomer_in_yakutsk,
+        also_ok=frozenset({"update_settings", "propose_booking"}),
     ),
     Scenario(
         "Перенеси мою стрижку на 16:00 того же дня",

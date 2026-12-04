@@ -31,6 +31,7 @@ from app.yclients import (
     match_salons,
     normalize_phone,
     parse_link,
+    sound_alike,
 )
 from tests.conftest import USER_ID, FakeLLM, FakeTelegram, UpdateFactory
 from tests.fake_google import FakeGoogle
@@ -404,6 +405,99 @@ async def test_slots_help_to_choose(
     assert [s.company_id for s in await rows(deps, SavedSalon)] == [SALON, 900]
 
 
+def test_booking_requests_are_recognised_by_their_words() -> None:
+    asked = [
+        "Запиши меня в барбершоп Kedr-Barber",
+        "Запиши меня на стрижку в Топор завтра в 15:00",
+        "Хочу записаться в барбершоп в Якутске",
+        "Запиши на стрижку в барбершоп сегодня в 17:00",
+        "можешь записать меня в салон?",
+        "запишите меня, пожалуйста, на маникюр",
+        "Запиши, пожалуйста, меня к мастеру",
+        "запишусь-ка я на массаж",
+        "нужна запись на маникюр в субботу",
+        "запишешь меня на стрижку?",
+        "Запиши нас с сыном на стрижку",
+        "как записаться в парикмахерскую",
+        "ЗАПИШИ МЕНЯ НА СТРИЖКУ",
+        "Запиши-ка меня на бороду",
+        "Запиши меня в студию Kedr на пятницу",
+        "запиши меня к косметологу в клинику на приём",
+    ]
+    other = [
+        "Запиши встречу с врачом на завтра в 15:00 в семейный",
+        "Запиши, что код от домофона 4815",
+        "запиши в покупки молоко и хлеб",
+        "Запиши дело: оплатить интернет",
+        "запиши мой вес 80 кг",
+        "Что у меня записано на завтра?",
+        "Запиши идею: сделать тёмную тему",
+        "я записал видео, посмотри",
+        "Запиши для меня заметку про отпуск",
+        "Запиши, что меня зовут Саша",
+        # Визит к врачу без названия места — событие в календаре, а не запись через сервис.
+        "Запиши меня к врачу на завтра в 15:00",
+        "запишите меня на приём к стоматологу в четверг",
+        "хочу записаться к терапевту",
+        "покажи записи за неделю",
+        "сколько стоит стрижка в барбершопе?",
+        "напомни постричь газон",
+        "Где поесть суши?",
+        "",
+    ]
+    assert [text for text in asked if not booking.is_request(text)] == []
+    assert [text for text in other if booking.is_request(text)] == []
+
+
+async def test_booking_switches_on_by_the_request_itself(
+    deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, llm: FakeLLM, yclients: FakeYclients,
+    shop: Shop, user: User,
+) -> None:  # fmt: skip
+    def offered() -> set[str]:
+        return {tool["function"]["name"] for tool in llm.requests[-1]["tools"]}
+
+    async def enabled_features() -> list[str]:
+        (stored,) = await rows(deps, User)
+        return list(stored.enabled_features or [])
+
+    # Обычная просьба запись не включает: инструментов записи у модели нет.
+    llm.say("Записал встречу.")
+    await tg.text("Запиши встречу с врачом на завтра в 15:00")
+    assert "find_salon" not in offered() and await enabled_features() == []
+    assert "Запись в салоны включена" not in llm.context()
+
+    # Просьба записать в салон включает запись ещё до первого обращения к модели: модели не
+    # нужно делать этот шаг самой, и ей нечем «вместо записи» искать салон в интернете.
+    llm.say("В какой салон записать?")
+    await tg.text("Запиши меня на стрижку завтра в 15:00")
+    assert len(llm.requests) == 2
+    assert {"find_salon", "find_booking_slots", "propose_booking"} <= offered()
+    assert "Запись в салоны включена" in llm.context()
+    assert await enabled_features() == ["booking"]
+    assert telegram.last_text == "В какой салон записать?"
+
+    # Человек сам заморозил запись: по словам она обратно не включается — модель спросит.
+    (stored,) = await rows(deps, User)
+    await change_user(deps, frozen_features={"booking": None})
+    llm.say("Запись в салоны заморожена. Включить?")
+    await tg.text("Запиши меня на маникюр")
+    assert "find_salon" not in offered()
+    (stored,) = await rows(deps, User)
+    assert stored.frozen_features == {"booking": None}
+
+
+async def test_booking_does_not_switch_on_without_the_service_key(
+    deps: Deps, tg: UpdateFactory, llm: FakeLLM, user: User, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # У бота нет ключа YCLIENTS: записать он всё равно не сможет, включать нечего.
+    monkeypatch.setattr(deps.agent, "_salons", YclientsClient(deps.http, ""))
+    llm.say("Запись в салоны на этом боте не настроена.")
+    await tg.text("Запиши меня на стрижку")
+    assert "find_salon" not in {tool["function"]["name"] for tool in llm.requests[-1]["tools"]}
+    (stored,) = await rows(deps, User)
+    assert not stored.enabled_features
+
+
 def test_salon_names_are_matched_the_way_people_say_them() -> None:
     def named(*titles: str) -> list[Salon]:
         return [Salon(id=number, title=title) for number, title in enumerate(titles, start=1)]
@@ -426,6 +520,28 @@ def test_salon_names_are_matched_the_way_people_say_them() -> None:
     ]
     assert found("эстетики") == ["Аура эстетики"]
     assert found("") == [] and found("такого нет") == []
+
+    # Город называют вместе с салоном, хотя в названии его нет, — в любом падеже.
+    def in_yakutsk(name: str) -> list[str]:
+        return [salon.title for salon in match_salons(city, name, town="г. Якутск")]
+
+    assert in_yakutsk("Kedr-Barber Якутск") == ["Kedr-Barber"]
+    assert in_yakutsk("барбершоп кедр барбер в Якутске") == ["Kedr-Barber"]
+    assert in_yakutsk("nordwind") == ["NORDWIND Якутск"] and in_yakutsk("Якутск") == []
+    assert found("Kedr-Barber Якутск") == []  # без города поиска это слово — часть названия
+
+    # Латинское название русскими буквами и на слух: гласные гуляют, согласные те же. Это не
+    # точное совпадение, поэтому такие салоны только предлагаются.
+    heard = named("Sunrise", "No Limits", "Мила", "Мела")
+
+    def alike(name: str, town: str = "") -> list[str]:
+        return [salon.title for salon in sound_alike(heard, name, town=town)]
+
+    assert match_salons(heard, "санрайз") == [] and alike("санрайз") == ["Sunrise"]
+    assert alike("ноу лимитс в Якутске", "Якутск") == ["No Limits"]
+    assert alike("барбершоп Санрайз") == ["Sunrise"]
+    # Короткие названия по одним согласным не сравниваются: «Мила» и «Мела» — разные салоны.
+    assert alike("мыла") == [] and alike("") == [] and alike("совсем другое") == []
     assert len(match_salons(named(*[f"Сеть {n}" for n in range(30)]), "сеть", limit=5)) == 5
 
 
@@ -468,6 +584,16 @@ async def test_salon_is_found_by_name_in_the_city_directory(
     assert (await find(salon_id=805))["salon"]["title"] == "Топор на Ленина"
     assert [s.company_id for s in await rows(deps, SavedSalon)] == [801, 803, 805]
     assert listings() == 2
+
+    # Название на слух: точного совпадения нет, поэтому бот не выбирает сам, а спрашивает.
+    yclients.add_salon(806, "Sunrise", "ул. Орджоникидзе, 5", city="Якутск")
+    deps.salons._directory.clear()
+    heard = await find(name="санрайз")
+    assert heard["status"] == "choose" and "Точного совпадения нет" in heard["note"]
+    assert [s["salon_id"] for s in heard["salons"]] == [806]
+    assert 806 not in [s.company_id for s in await rows(deps, SavedSalon)]
+    # Город в названии не мешает: «Kedr-Barber Якутск» — это тот же салон.
+    assert (await find(name="Kedr-Barber Якутск"))["salon"]["salon_id"] == 801
 
     # Город можно назвать в просьбе: московский салон находится, хотя человек из Якутска.
     assert (await find(name="топор", city="г. Москва"))["salon"]["salon_id"] == SALON

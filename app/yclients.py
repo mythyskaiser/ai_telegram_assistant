@@ -325,12 +325,39 @@ def _latin(text: str) -> str:
     return "".join(_LATIN.get(char, char) for char in text)
 
 
-def match_salons(salons: Sequence[Salon], name: str, limit: int = 12) -> list[Salon]:
+# Латинские буквы, которые по-русски на слух не различаются.
+_SOUND = str.maketrans({"w": "v", "c": "k", "q": "k", "x": "ks", "z": "s"})
+_VOWELS = frozenset("aeiouy")
+# Короче этого согласные названия совпадают слишком часто, чтобы на них полагаться.
+MIN_SKELETON = 4
+
+
+def _comparable(text: str, town: str) -> str:
+    """Название для сравнения: латиницей и без города — «Sunrise Якутск» это «Sunrise»."""
+    words = _latin(_plain(text)).split()
+    # Город узнаётся и в падеже: «в Якутске», «из Москвы» — по началу слова.
+    stems = [word[: max(4, len(word) - 1)] for word in _latin(city_name(town)).split()]
+    kept = [word for word in words if not any(word.startswith(stem) for stem in stems)]
+    return " ".join(kept or words)
+
+
+def _skeleton(text: str) -> str:
+    """Согласные названия подряд: «санрайз» и «Sunrise» на слух одно и то же — «snrs»."""
+    letters = text.replace("ph", "f").replace("ck", "k").translate(_SOUND)
+    kept = [char for char in letters if char.isalpha() and char not in _VOWELS]
+    # Сдвоенные согласные на слух не отличаются от одиночных.
+    return "".join(char for index, char in enumerate(kept) if not index or char != kept[index - 1])
+
+
+def match_salons(
+    salons: Sequence[Salon], name: str, limit: int = 12, town: str = ""
+) -> list[Salon]:
     """Салоны, название которых подходит под сказанное человеком; лучшие совпадения — первыми.
 
     Точное совпадение вытесняет остальные: если салон «Аура» есть, «Аура эстетики» не нужна.
+    `town` — город поиска: его часто называют вместе с салоном, а в самом названии его нет.
     """
-    wanted = _latin(_plain(name))
+    wanted = _comparable(name, town)
     if not wanted:
         return []
     words = [word for word in wanted.split() if word not in {_latin(g) for g in _GENERIC}]
@@ -338,7 +365,7 @@ def match_salons(salons: Sequence[Salon], name: str, limit: int = 12) -> list[Sa
     core = " ".join(words)
     ranked: list[tuple[int, str, Salon]] = []
     for salon in salons:
-        title = _latin(_plain(salon.title))
+        title = _comparable(salon.title, town)
         if title in (wanted, core):
             rank = 0
         elif core in title:
@@ -356,6 +383,21 @@ def match_salons(salons: Sequence[Salon], name: str, limit: int = 12) -> list[Sa
     # Точное совпадение — только оно; иначе всё, что подошло, лучшее первым.
     kept = [item for item in ranked if item[0] == best] if best == 0 else ranked
     return [salon for _, _, salon in sorted(kept, key=lambda item: item[:2])][:limit]
+
+
+def sound_alike(salons: Sequence[Salon], name: str, limit: int = 3, town: str = "") -> list[Salon]:
+    """Салоны, название которых звучит как сказанное: «санрайз» — это Sunrise.
+
+    Латинское название часто пишут и диктуют русскими буквами, и гласные при этом гуляют.
+    Сравниваются только согласные, поэтому совпадение не точное: такой салон нужно предложить
+    человеку, а не выбирать за него.
+    """
+    words = [w for w in _comparable(name, town).split() if w not in {_latin(g) for g in _GENERIC}]
+    wanted = _skeleton(" ".join(words))
+    if len(wanted) < MIN_SKELETON:
+        return []
+    found = [s for s in salons if _skeleton(_comparable(s.title, town)) == wanted]
+    return sorted(found, key=lambda salon: salon.title)[:limit]
 
 
 def _error(status: int, body: Any) -> YclientsError:
