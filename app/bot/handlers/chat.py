@@ -101,7 +101,8 @@ async def process_text(
     await send_agent_reply(message, reply, nextsteps.keyboard(steps))
     # Ассистент мог заморозить или вернуть функцию — тогда кнопки меню уже другие.
     await refresh_menu(message.bot, user, menu_before)
-    if user.debug_enabled and reply.steps:
+    # След ответа — только разработчикам, даже если режим когда-то включил обычный человек.
+    if user.debug_enabled and deps.is_admin(user.id) and reply.steps:
         await send_html(message.bot, message.chat.id, format_trace(reply.steps))
     for screen in reply.screens:
         await send_screen(deps, session, user, screen)

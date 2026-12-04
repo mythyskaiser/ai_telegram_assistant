@@ -1,4 +1,4 @@
-"""Как работает бот изнутри: след ответа для любого пользователя и статистика для разработчиков."""
+"""Как работает бот изнутри: след ответа и статистика — для разработчиков."""
 
 from __future__ import annotations
 
@@ -28,8 +28,14 @@ KIND_TITLES = {"text": "текст", "voice": "голос", "photo": "фото",
 
 
 @router.message(Command("debug"))
-async def cmd_debug(message: Message, user: User) -> None:
-    """Включает и выключает показ шагов ответа. Каждый видит только свои."""
+async def cmd_debug(message: Message, deps: Deps, user: User) -> None:
+    """Включает и выключает показ шагов ответа — только для разработчиков.
+
+    В следе видны модели, инструменты и расход токенов: пользователю это ни к чему.
+    """
+    if not deps.is_admin(user.id):
+        await message.answer(ADMINS_ONLY)
+        return
     user.debug_enabled = not user.debug_enabled
     await message.answer(DEBUG_ON if user.debug_enabled else DEBUG_OFF)
 

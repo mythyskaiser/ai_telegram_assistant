@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from app.alerts import COOLDOWN, OUTAGE_AFTER, AdminAlerts
 from app.bot import views
+from app.bot.dispatcher import COMMANDS
 from app.bot.handlers.insight import ADMINS_ONLY, DEBUG_OFF, DEBUG_ON
 from app.bot.trace import format_trace
 from app.db.models import Activity, ErrorLog, User
@@ -74,11 +75,11 @@ async def test_debug_shows_the_steps_of_an_answer(
     deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, llm: FakeLLM, user: User
 ) -> None:
     llm.usage = USAGE
-    await tg.text("/debug")
+    await tg.text("/debug", user_id=ADMIN_ID)
     assert telegram.last_text == DEBUG_ON
 
     llm.call(("add_to_shopping_list", {"items": [{"title": "молоко"}]})).say("Добавил молоко.")
-    await tg.text("добавь молоко в покупки")
+    await tg.text("добавь молоко в покупки", user_id=ADMIN_ID)
     answer, trace = telegram.texts[-2:]
     assert answer == "Добавил молоко."
     assert trace.startswith("🔍 <b>Как я отвечал</b> · ") and "0.18 ₽" in trace
@@ -90,15 +91,25 @@ async def test_debug_shows_the_steps_of_an_answer(
     assert "получил: {&quot;added&quot;" in trace or 'получил: {"added"' in trace
     assert "<b>Шаг 2</b>" in trace and "Инструменты не понадобились" in trace
 
-    # Режим у каждого свой: другому человеку след не приходит.
-    llm.say("Привет!")
-    await tg.text("привет", user_id=ADMIN_ID)
-    assert telegram.sent_to(ADMIN_ID)[-1].text == "Привет!"
-
+    # Обычному человеку команда недоступна, и след ему не приходит — даже если режим у него
+    # остался включённым с тех пор, когда команда была общей.
     await tg.text("/debug")
+    assert telegram.last_text == ADMINS_ONLY
+    async with deps.db.session() as session:
+        stored = await session.get(User, USER_ID)
+        assert stored is not None and stored.debug_enabled is False
+        stored.debug_enabled = True
+        await session.commit()
+    llm.say("Привет!")
+    await tg.text("привет")
+    assert telegram.last_text == "Привет!"
+    # В меню команд её тоже нет.
+    assert "debug" not in {command.command for command in COMMANDS}
+
+    await tg.text("/debug", user_id=ADMIN_ID)
     assert telegram.last_text == DEBUG_OFF
     llm.say("Список пуст.")
-    await tg.text("что купить?")
+    await tg.text("что купить?", user_id=ADMIN_ID)
     assert telegram.last_text == "Список пуст."
 
 
@@ -271,11 +282,12 @@ async def test_help_lists_developer_commands_only_for_developers(
     deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, user: User
 ) -> None:
     await tg.text("/help")
-    assert "/features" in telegram.last_text and "/debug" in telegram.last_text
+    assert "/features" in telegram.last_text and "/debug" not in telegram.last_text
     assert "/stats" not in telegram.last_text and "/broadcast" not in telegram.last_text
     await tg.text("/help", user_id=ADMIN_ID)
     shown = telegram.sent_to(ADMIN_ID)[-1].text
     assert "<b>Разработчикам</b>" in shown and "/stats" in shown and "/broadcast" in shown
+    assert "/debug" in shown
 
 
 async def test_costs_include_ordinary_answers(

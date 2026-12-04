@@ -68,7 +68,6 @@ COMMANDS = [
     BotCommand(command="settings", description="Настройки"),
     BotCommand(command="features", description="Заморозить ненужные функции"),
     BotCommand(command="menu", description="Настроить кнопки меню"),
-    BotCommand(command="debug", description="Показывать, как я отвечал"),
     BotCommand(command="idea", description="Идея для разработчиков"),
     BotCommand(command="connect", description="Подключить Google"),
     BotCommand(command="help", description="Что я умею"),
