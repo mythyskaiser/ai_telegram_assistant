@@ -25,11 +25,13 @@ from app.bot.keyboards import (
 )
 from app.db.models import ChatMessage, GoogleAccount, PendingAction, Reminder, User
 from app.deps import Deps
+from app.dgis import DgisClient
 from app.services import lists, reminders
 from app.services.users import now_for
 from app.timeutils import get_tz, utcnow
 from app.web.oauth_server import create_app
-from tests.conftest import USER_ID, FakeLLM, FakeTelegram, UpdateFactory
+from app.yclients import YclientsClient
+from tests.conftest import ADMIN_ID, USER_ID, FakeLLM, FakeTelegram, UpdateFactory
 from tests.fake_google import FakeGoogle
 
 TOKYO = get_tz("Asia/Tokyo")
@@ -63,6 +65,43 @@ async def test_start_registers_user_and_shows_menu(
     message = telegram.of("SendMessage")[0]
     assert "Привет, Иван" in message.text and "/connect" in message.text
     assert message.reply_markup.keyboard[0][0].text == "📅 Сегодня"
+
+
+async def test_start_and_help_offer_what_this_bot_can_do(
+    deps: Deps, tg: UpdateFactory, telegram: FakeTelegram, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await tg.text("/start")
+    greeting = telegram.of("SendMessage")[0].text
+    # В «Попробуй» есть и новые возможности: места с рейтингом, запись в салон и остальное.
+    assert "места из 2ГИС с рейтингом и часами работы" in greeting
+    assert "найду салон и запишу через YCLIENTS" in greeting
+    assert "«Жду от Пети отчёт до пятницы»" in greeting and "«Хочу считать калории»" in greeting
+    assert len(greeting) < 4096
+
+    # Справка — два сообщения: что умею и список команд; меню кнопок — под вторым.
+    telegram.clear()
+    await tg.text("/help", user_id=ADMIN_ID)
+    intro, commands = telegram.of("SendMessage")
+    assert intro.text.startswith("<b>Что я умею</b>") and intro.reply_markup is None
+    assert "<b>Места рядом</b>" in intro.text and "<b>Запись в салоны</b>" in intro.text
+    assert "рейтинг и число отзывов" in intro.text and "после кнопки «Записать»" in intro.text
+    assert commands.text.startswith("<b>Быстрые команды</b>") and "/bookings" in commands.text
+    assert commands.reply_markup is not None and "<b>Разработчикам</b>" in commands.text
+    assert max(len(intro.text), len(commands.text)) < 4096
+
+    # Бот без ключей 2ГИС и YCLIENTS, без поиска и новостей этого не обещает.
+    monkeypatch.setattr(deps, "places", DgisClient(deps.http, ""))
+    monkeypatch.setattr(deps, "salons", YclientsClient(deps.http, ""))
+    monkeypatch.setattr(deps, "web", None)
+    monkeypatch.setattr(deps, "channels", None)
+    telegram.clear()
+    await tg.text("/help")
+    plain = telegram.of("SendMessage")[0].text
+    assert "2ГИС" not in plain and "YCLIENTS" not in plain and "Интернет" not in plain
+    assert "Новости из каналов" not in plain and "«Жду от Пети отчёт до пятницы»" in plain
+    telegram.clear()
+    await tg.text("/start")
+    assert "2ГИС" not in telegram.of("SendMessage")[0].text
 
 
 async def test_access_can_be_restricted(
