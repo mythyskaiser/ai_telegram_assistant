@@ -55,6 +55,9 @@ CHUNK_CHARS = 3500
 MAX_DIGEST_MESSAGES = 4
 # Публикация статьи: столько попыток и такие паузы между ними, секунды. Повторяются только
 # попытки, на которые сервис не ответил; его отказ (например, FLOOD_WAIT) повтором не лечится.
+# Столько секунд сводка ждёт статью. Обычно страница создаётся за пару секунд; если сервис
+# не успел или закрыт провайдером, сводка приходит текстом в чат.
+ARTICLE_WAIT = 15.0
 PUBLISH_ATTEMPTS = 3
 PUBLISH_PAUSES = (2.0, 5.0)
 # Не меньше стольких постов берётся из каждого канала, сколько бы каналов ни было.
@@ -192,6 +195,29 @@ def _story_block(story: Story, titles: Mapping[str, str]) -> str:
     return f"<b>{esc(story.title)}</b>\n{esc(story.summary)} <i>{links}</i>"
 
 
+def _top(label: str, counts: str, article: Article) -> str:
+    """Шапка сводки и заголовки главного."""
+    head = f"📰 <b>Новости {esc(label)}</b>\n{counts}"
+    headlines = "\n".join(f"• {esc(s.title)}" for s in article.main[:HEADLINES_IN_MESSAGE])
+    return f"{head}\n\n{headlines}\n\n"
+
+
+def format_article_digest(
+    label: str, counts: str, article: Article, url: str, failed: Sequence[str]
+) -> str:
+    """Сводка одним сообщением: шапка, заголовки главного и ссылка на статью.
+
+    Так сводка выглядит, когда статья опубликована: пересказы, картинки и ссылки на исходные
+    посты человек читает в ней, а чат остаётся коротким.
+    """
+    stories = len(article.main) + len(article.extra)
+    word = plural(stories, "сюжет", "сюжета", "сюжетов")
+    link = f'<a href="{html.escape(url, quote=True)}">Читать статью</a>'
+    return f"{_top(label, counts, article)}📖 {link} — {stories} {word} с картинками." + (
+        _failed_line(failed)
+    )
+
+
 def format_digest(
     label: str,
     counts: str,
@@ -199,16 +225,14 @@ def format_digest(
     titles: Mapping[str, str],
     failed: Sequence[str],
 ) -> list[str]:
-    """Сводка для чата — по одному тексту на сообщение.
+    """Сводка целиком в чате — по одному тексту на сообщение. Нужна, когда статьи нет.
 
     В первом сообщении — шапка и главные заголовки, под ними раскрывающийся блок с
     пересказами; что не поместилось, идёт следующими сообщениями такими же блоками. Свёрнутый
     блок занимает три строки, так что длинная сводка не заливает чат, а читается целиком
     прямо в нём.
     """
-    head = f"📰 <b>Новости {esc(label)}</b>\n{counts}"
-    headlines = "\n".join(f"• {esc(s.title)}" for s in article.main[:HEADLINES_IN_MESSAGE])
-    top = f"{head}\n\n{headlines}\n\n"
+    top = _top(label, counts, article)
     chunks: list[list[str]] = [[]]
     used, budget, shown = 0, CHUNK_CHARS - len(top), 0
     for story in article.main:
@@ -234,7 +258,7 @@ def format_digest(
 
 
 def format_article_link(url: str, article: Article) -> str:
-    """Сообщение со ссылкой на статью: приходит вслед за сводкой, когда страница создана."""
+    """Ссылка на статью вслед за сводкой в чате: страница создалась позже, чем её ждали."""
     more = len(article.extra)
     extra = f" и ещё {more} {plural(more, 'сюжетом', 'сюжетами', 'сюжетами')}" if more else ""
     link = f'<a href="{html.escape(url, quote=True)}">Эта же сводка статьёй</a>'
@@ -338,14 +362,20 @@ async def _publish(deps: Deps, title: str, content: list[Node]) -> str | None:
     return None
 
 
-async def _send_article(deps: Deps, user_id: int, title: str, article: Article) -> None:
-    """Публикует статью и присылает ссылку на неё. Сводка к этому моменту уже в чате."""
+async def _publish_quietly(deps: Deps, user_id: int, title: str, article: Article) -> str | None:
+    """Публикует статью; любая ошибка — это «статьи нет», а не сорванная сводка."""
     try:
-        url = await _publish(deps, title, article.content)
+        return await _publish(deps, title, article.content)
     except Exception:
-        # Работа идёт в фоне: необработанная ошибка здесь не должна пропасть молча.
         log.exception("ошибка при публикации статьи со сводкой для пользователя %s", user_id)
-        return
+        return None
+
+
+async def _send_late_link(
+    deps: Deps, user_id: int, publishing: asyncio.Future[str | None], article: Article
+) -> None:
+    """Статья не успела к сводке: когда она опубликуется, ссылка придёт отдельным сообщением."""
+    url = await publishing
     if url is None:
         return
     with contextlib.suppress(TelegramAPIError):
@@ -355,6 +385,37 @@ async def _send_article(deps: Deps, user_id: int, title: str, article: Article) 
             # По ссылке на статью Telegram показывает кнопку «Быстрый просмотр».
             link_preview_options=LinkPreviewOptions(is_disabled=False, url=url),
         )
+
+
+async def _deliver(
+    deps: Deps,
+    user_id: int,
+    *,
+    label: str,
+    counts: str,
+    title: str,
+    article: Article,
+    titles: Mapping[str, str],
+    failed: Sequence[str],
+) -> None:
+    """Присылает сводку: статьёй, если она опубликовалась, иначе — текстом в чат."""
+    publishing = asyncio.ensure_future(_publish_quietly(deps, user_id, title, article))
+    try:
+        url = await asyncio.wait_for(asyncio.shield(publishing), ARTICLE_WAIT)
+    except TimeoutError:
+        url = None
+    if url is not None:
+        await deps.bot.send_message(
+            user_id,
+            format_article_digest(label, counts, article, url, failed),
+            # По ссылке на статью Telegram показывает кнопку «Быстрый просмотр».
+            link_preview_options=LinkPreviewOptions(is_disabled=False, url=url),
+        )
+        return
+    for text in format_digest(label, counts, article, titles, failed):
+        await send_html(deps.bot, user_id, text)
+    if not publishing.done():
+        deps.spawn(_send_late_link(deps, user_id, publishing, article))
 
 
 async def _run(deps: Deps, user_id: int, source: Source, announce: bool) -> bool:
@@ -422,10 +483,10 @@ async def _run(deps: Deps, user_id: int, source: Source, announce: bool) -> bool
             main_count=settings.news_main_stories,
         )
 
-    for text in format_digest(label, counts, article, titles, failed):
-        await send_html(deps.bot, user_id, text)
-    # Статья — дополнение к сводке: публикуется в фоне, чтобы человек не ждал Telegraph.
-    deps.spawn(_send_article(deps, user_id, f"Новости {label} · {day}", article))
+    await _deliver(
+        deps, user_id, label=label, counts=counts, title=f"Новости {label} · {day}",
+        article=article, titles=titles, failed=failed,
+    )  # fmt: skip
 
     async with deps.db.session() as session:
         user = await session.get(User, user_id)
