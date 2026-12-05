@@ -24,6 +24,7 @@ from dataclasses import dataclass
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
+from aiohttp.http_exceptions import BadHttpMessage
 
 from app.db.base import Database
 from app.db.models import ErrorLog
@@ -197,6 +198,11 @@ class _AlertHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         # Собственные сбои уведомлений не пересылаются: иначе получился бы замкнутый круг.
         if record.name == __name__ or self._loop.is_closed():
+            return
+        # Веб-сервер бота открыт в интернет, и сканеры портов шлют ему не HTTP, а что попало.
+        # Такой запрос отклонён, как и должен быть: это не сбой бота.
+        error = record.exc_info[1] if record.exc_info else None
+        if isinstance(error, BadHttpMessage):
             return
         # Журнал пишут и из других потоков (распознавание речи) — передаём в поток бота.
         with contextlib.suppress(RuntimeError):

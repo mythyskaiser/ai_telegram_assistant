@@ -13,6 +13,21 @@ from app.errors import AssistantError, GoogleApiError
 TokenGetter = Callable[[bool], Awaitable[str]]
 
 
+async def together[T](*requests: Awaitable[T]) -> list[T]:
+    """Выполняет запросы одновременно и возвращается, только когда закончились все.
+
+    `asyncio.gather` при первой ошибке сразу отдаёт её вызывающему, а остальные запросы
+    продолжают работать сами по себе. Запросы к Google берут токен через сессию БД
+    вызывающего: такой брошенный запрос писал в сессию, которую тот уже откатил или закрыл,
+    и незакрытая запись блокировала базу для всех, пока её не убирал сборщик мусора.
+    """
+    results = await asyncio.gather(*requests, return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    return list(results)  # type: ignore[arg-type]
+
+
 class GoogleClient:
     """Добавляет к запросам access-токен и один раз повторяет запрос после его обновления.
 
@@ -25,14 +40,23 @@ class GoogleClient:
         self._http = http
         self._get_token = get_token
         self._token: str | None = None
+        self._failed: AssistantError | None = None
         self._lock = asyncio.Lock()
 
     async def _auth_header(self, *, stale: str | None = None) -> tuple[str, dict[str, str]]:
         async with self._lock:
-            if self._token is None:
-                self._token = await self._get_token(False)
-            elif stale is not None and self._token == stale:
-                self._token = await self._get_token(True)
+            if self._failed is not None:
+                # Токен получить не удалось. Соседние запросы не идут за ним снова: первый
+                # отказ уже ушёл вызывающему, и сессия БД, возможно, им откатена.
+                raise self._failed
+            try:
+                if self._token is None:
+                    self._token = await self._get_token(False)
+                elif stale is not None and self._token == stale:
+                    self._token = await self._get_token(True)
+            except AssistantError as exc:
+                self._failed = exc
+                raise
             return self._token, {"Authorization": f"Bearer {self._token}"}
 
     async def request(

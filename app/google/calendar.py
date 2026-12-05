@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import datetime as dt
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -11,7 +10,7 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from app.errors import AssistantError, GoogleApiError
-from app.google.client import GoogleClient
+from app.google.client import GoogleClient, together
 
 API = "https://www.googleapis.com/calendar/v3"
 
@@ -171,7 +170,7 @@ class CalendarService:
     ) -> list[CalendarEvent]:
         """События из выбранных календарей одним списком, отсортированным по времени."""
         keys = list(dict.fromkeys(calendars)) if calendars else list(self._calendars)
-        chunks = await asyncio.gather(*(self._fetch(key, time_min, time_max) for key in keys))
+        chunks = await together(*(self._fetch(key, time_min, time_max) for key in keys))
         return sort_events(event for chunk in chunks for event in chunk)
 
     async def _fetch(

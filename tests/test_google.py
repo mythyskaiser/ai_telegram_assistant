@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 from sqlalchemy import text
 
 from app.db.models import GoogleAccount, User
 from app.deps import Deps
-from app.errors import AssistantError, CalendarsNotConfigured, GoogleNotConnected
+from app.errors import (
+    AssistantError,
+    CalendarsNotConfigured,
+    GoogleAccessLost,
+    GoogleNotConnected,
+)
 from app.google.calendar import CalendarEvent, free_slots
+from app.google.client import GoogleClient, together
 from app.google.oauth import parse_redirect
 from app.timeutils import day_bounds, get_tz, utcnow
 from tests.fake_google import FakeGoogle
@@ -216,3 +224,45 @@ async def test_unread_emails_contain_only_metadata(
     assert len(fetched) == 2
     assert all(r.url.params["format"] == "metadata" for r in fetched)
     assert "СЕКРЕТНОЕ" not in repr(emails)
+
+
+# --- одновременные запросы ---
+
+
+async def test_parallel_requests_ask_for_token_once_even_when_it_fails(google: FakeGoogle) -> None:
+    asked = 0
+
+    async def no_token(force_refresh: bool) -> str:
+        nonlocal asked
+        asked += 1
+        await asyncio.sleep(0)
+        raise GoogleAccessLost("Доступ к Google отозван или истёк.")
+
+    async with httpx.AsyncClient(transport=google.transport()) as http:
+        client = GoogleClient(http, no_token)
+        url = "https://www.googleapis.com/calendar/v3/users/me/calendarList"
+        with pytest.raises(GoogleAccessLost):
+            await together(client.get(url), client.get(url), client.get(url))
+        # Отказ запомнен: за токеном, а значит и в сессию БД, никто не идёт второй раз.
+        with pytest.raises(GoogleAccessLost):
+            await client.get(url)
+    assert asked == 1
+    assert google.requests == []
+
+
+async def test_failed_request_is_reported_only_after_the_others_finish() -> None:
+    finished: list[str] = []
+
+    async def fails() -> str:
+        raise AssistantError("календарь недоступен")
+
+    async def slow() -> str:
+        await asyncio.sleep(0.05)
+        finished.append("второй календарь")
+        return "ok"
+
+    with pytest.raises(AssistantError):
+        await together(fails(), slow())
+    # Ни один запрос не остался работать сам по себе после того, как ошибка ушла наверх.
+    assert finished == ["второй календарь"]
+    assert await together(slow(), slow()) == ["ok", "ok"]

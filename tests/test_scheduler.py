@@ -280,6 +280,13 @@ async def test_lost_google_access_of_one_person_does_not_stop_reminders_for_othe
 
     assert await jobs.scan_calendar_events(deps) == 1
 
+    # Оба календаря спрашиваются одновременно, но за токеном бот сходил один раз, и ни один
+    # запрос не остался работать с базой после задания: иначе его незакрытая запись
+    # блокировала бы базу для всех остальных.
+    assert google.paths("POST") == ["POST /token"]
+    assert deps.db.engine.pool.checkedout() == 0
+    await jobs.cleanup(deps)
+
     assert [r.user_id for r in await all_reminders(deps)] == [NEIGHBOUR_ID]
     # Отключение запоминается, и человек один раз узнаёт, почему календарь замолчал.
     assert not await has_google(deps, USER_ID) and await has_google(deps, NEIGHBOUR_ID)

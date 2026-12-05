@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 import openai
 import pytest
+from aiohttp.http_exceptions import BadHttpMethod
 from sqlalchemy import select
 
 from app.alerts import COOLDOWN, OUTAGE_AFTER, AdminAlerts
@@ -241,6 +242,22 @@ async def test_alert_carries_no_secrets_and_no_message_text(
     await asyncio.to_thread(logging.getLogger("app.stt").error, "модель речи не загрузилась")
     await settle(alerts)
     assert "модель речи не загрузилась" in telegram.sent_to(ADMIN_ID)[-1].text
+
+
+async def test_garbage_sent_to_the_web_server_is_not_an_alert(
+    deps: Deps, telegram: FakeTelegram, alerts: AdminAlerts
+) -> None:
+    # Сканер портов прислал веб-серверу бота не HTTP: запрос отклонён, чинить нечего.
+    try:
+        raise BadHttpMethod("GET\x00")
+    except BadHttpMethod:
+        logging.getLogger("aiohttp.server").exception("Error handling request from 192.0.2.7")
+    await settle(alerts)
+    assert telegram.sent_to(ADMIN_ID) == []
+    # Настоящая ошибка того же веб-сервера по-прежнему доходит.
+    logging.getLogger("aiohttp.server").error("Error handling request")
+    await settle(alerts)
+    assert len(telegram.sent_to(ADMIN_ID)) == 1
 
 
 async def test_long_model_outage_is_reported_and_short_one_is_not(

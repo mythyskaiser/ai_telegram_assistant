@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import datetime as dt
 import html
 from dataclasses import dataclass
@@ -15,7 +14,7 @@ from email.utils import parseaddr
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from app.google.client import GoogleClient
+from app.google.client import GoogleClient, together
 from app.timeutils import UTC
 
 API = "https://gmail.googleapis.com/gmail/v1/users/me"
@@ -113,7 +112,7 @@ class GmailService:
             f"{API}/messages", params={"q": search, "maxResults": limit}
         )
         ids = [m["id"] for m in listing.get("messages", [])]
-        messages = await asyncio.gather(*(self._metadata(message_id) for message_id in ids))
+        messages = await together(*(self._metadata(message_id) for message_id in ids))
         return sorted(
             (parse_message(m, self._tz) for m in messages), key=lambda m: m.date, reverse=True
         )
