@@ -22,6 +22,9 @@ from app.timeutils import UTC
 
 log = logging.getLogger(__name__)
 
+# Секунды ожидания чужой записи в SQLite, прежде чем считать базу занятой.
+WRITE_WAIT = 60
+
 
 class UTCDateTime(TypeDecorator[dt.datetime]):
     """Хранит момент времени в UTC и всегда возвращает осведомлённый datetime.
@@ -55,7 +58,11 @@ class Database:
         self.is_sqlite = parsed.get_backend_name() == "sqlite"
         connect_args: dict[str, object] = {}
         if self.is_sqlite:
-            connect_args["timeout"] = 15
+            # Сколько ждать, пока другое соединение закончит запись. Запись бывает долгой:
+            # задание обновило токен Google и, не закрыв транзакцию, ждёт ответа сервиса.
+            # С запасом на такой случай соседнее задание дождётся, а не упадёт с
+            # «database is locked».
+            connect_args["timeout"] = WRITE_WAIT
             if parsed.database and parsed.database != ":memory:":
                 Path(parsed.database).parent.mkdir(parents=True, exist_ok=True)
         self.engine: AsyncEngine = create_async_engine(url, connect_args=connect_args)

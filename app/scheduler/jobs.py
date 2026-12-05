@@ -8,7 +8,7 @@ import logging
 
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from sqlalchemy import delete, select
+from sqlalchemy import Select, delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import features
@@ -36,7 +36,7 @@ from app.db.models import (
     WebSubscription,
 )
 from app.deps import Deps
-from app.errors import AssistantError, GoogleApiError
+from app.errors import AssistantError, GoogleAccessLost, GoogleApiError
 from app.google.gmail import MAX_EMAILS
 from app.google.oauth import STATE_TTL
 from app.services import (
@@ -221,32 +221,78 @@ async def scan_calendar_events(deps: Deps) -> int:
     created = 0
     async with deps.db.session() as session:
         stmt = (
-            select(User)
+            select(User.id)
             .join(GoogleAccount, GoogleAccount.user_id == User.id)
             .where(
                 User.event_reminders_enabled.is_(True),
                 User.work_calendar_id.is_not(None),
                 User.family_calendar_id.is_not(None),
             )
+            .order_by(User.id)
         )
-        for user in (await session.scalars(stmt)).all():
-            if not features.is_on(user, "calendar"):
+        for user_id in await _ids(session, stmt):
+            user = await session.get(User, user_id)
+            if user is None or not features.is_on(user, "calendar"):
                 continue
             try:
                 created += await _scan_user(deps, session, user)
                 await session.commit()
                 deps.service_ok("google")
+            except GoogleAccessLost as exc:
+                await _google_lost(deps, session, user_id, exc)
             except AssistantError as exc:
                 await session.rollback()
-                log.info("календарь пользователя %s недоступен: %s", user.id, exc)
+                log.info("календарь пользователя %s недоступен: %s", user_id, exc)
                 if isinstance(exc, GoogleApiError) and exc.status >= 500:
                     # Сбой на стороне Google, а не у пользователя: о затяжном отказе
                     # узнают разработчики.
                     deps.service_failed("google")
             except Exception:
                 await session.rollback()
-                log.exception("ошибка при просмотре календаря пользователя %s", user.id)
+                log.exception("ошибка при просмотре календаря пользователя %s", user_id)
     return created
+
+
+async def _ids(session: AsyncSession, stmt: Select[tuple[int]]) -> list[int]:
+    """Номера людей для прохода задания.
+
+    Проход идёт по номерам, а сам человек читается заново на каждом шаге: откат после чужой
+    ошибки делает устаревшими все объекты сессии, и обращение к такому объекту — даже к его
+    номеру в сообщении журнала — обрывает задание для всех, кто стоит в списке дальше.
+    """
+    return list((await session.scalars(stmt)).all())
+
+
+GOOGLE_LOST = (
+    "🔌 {reason}\n\n"
+    "Пока Google не подключён, я не вижу календарь и почту: напоминаний о встречах и сообщений "
+    "о письмах не будет."
+)
+
+
+async def _google_lost(
+    deps: Deps, session: AsyncSession, user_id: int, error: GoogleAccessLost
+) -> None:
+    """Доступ к Google отозван или истёк: запоминает это и один раз говорит человеку.
+
+    Токены к этому моменту уже удалены из сессии. Если удаление откатить, бот при каждой
+    проверке снова ходил бы к Google за тем же отказом, а человек так и не узнал бы, почему
+    замолчали напоминания.
+    """
+    try:
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        log.exception("не удалось записать отключение Google у пользователя %s", user_id)
+        return
+    log.info("пользователь %s: %s", user_id, error)
+    user = await session.get(User, user_id)
+    with contextlib.suppress(TelegramAPIError):
+        await deps.bot.send_message(
+            user_id,
+            GOOGLE_LOST.format(reason=fmt.esc(str(error))),
+            disable_notification=user is not None and in_quiet_hours(user),
+        )
 
 
 async def _scan_user(deps: Deps, session: AsyncSession, user: User) -> int:
@@ -499,25 +545,29 @@ async def check_important_mail(deps: Deps) -> int:
     sent = 0
     async with deps.db.session() as session:
         stmt = (
-            select(User)
+            select(User.id)
             .join(GoogleAccount, GoogleAccount.user_id == User.id)
             .where(User.mail_alerts_enabled.is_(True))
+            .order_by(User.id)
         )
-        for user in (await session.scalars(stmt)).all():
-            if in_quiet_hours(user) or not features.is_on(user, "mail"):
+        for user_id in await _ids(session, stmt):
+            user = await session.get(User, user_id)
+            if user is None or in_quiet_hours(user) or not features.is_on(user, "mail"):
                 continue
             try:
                 sent += await _alert_user_about_mail(deps, session, user)
                 await session.commit()
+            except GoogleAccessLost as exc:
+                await _google_lost(deps, session, user_id, exc)
             except AssistantError as exc:
                 await session.rollback()
-                log.info("почта пользователя %s недоступна: %s", user.id, exc)
+                log.info("почта пользователя %s недоступна: %s", user_id, exc)
             except TelegramForbiddenError:
                 user.mail_alerts_enabled = False
                 await session.commit()
             except Exception:
                 await session.rollback()
-                log.exception("ошибка при проверке почты пользователя %s", user.id)
+                log.exception("ошибка при проверке почты пользователя %s", user_id)
     return sent
 
 
@@ -570,24 +620,28 @@ async def forward_contact_mail(deps: Deps) -> int:
     sent = 0
     async with deps.db.session() as session:
         stmt = (
-            select(User)
+            select(User.id)
             .join(GoogleAccount, GoogleAccount.user_id == User.id)
             .where(User.id.in_(select(MailContact.user_id)))
+            .order_by(User.id)
         )
-        for user in (await session.scalars(stmt)).all():
-            if not features.is_on(user, "contacts"):
+        for user_id in await _ids(session, stmt):
+            user = await session.get(User, user_id)
+            if user is None or not features.is_on(user, "contacts"):
                 continue
             try:
                 sent += await _forward_letters(deps, session, user)
                 await session.commit()
+            except GoogleAccessLost as exc:
+                await _google_lost(deps, session, user_id, exc)
             except AssistantError as exc:
                 await session.rollback()
-                log.info("почта пользователя %s недоступна: %s", user.id, exc)
+                log.info("почта пользователя %s недоступна: %s", user_id, exc)
             except TelegramForbiddenError:
                 await session.rollback()
             except Exception:
                 await session.rollback()
-                log.exception("ошибка при пересылке писем пользователю %s", user.id)
+                log.exception("ошибка при пересылке писем пользователю %s", user_id)
     return sent
 
 
@@ -700,7 +754,10 @@ async def send_weekly_summaries(deps: Deps) -> int:
     """
     sent = 0
     async with deps.db.session() as session:
-        for user in (await session.scalars(select(User))).all():
+        for user_id in await _ids(session, select(User.id).order_by(User.id)):
+            user = await session.get(User, user_id)
+            if user is None:
+                continue
             now = now_for(user)
             if not weekly.is_due(user, now):
                 continue
@@ -720,14 +777,14 @@ async def send_weekly_summaries(deps: Deps) -> int:
                         user.weekly_offered = True
                     sent += 1
             except TelegramForbiddenError:
-                log.info("пользователь %s заблокировал бота, итоги недели не отправлены", user.id)
+                log.info("пользователь %s заблокировал бота, итоги недели не отправлены", user_id)
             except TelegramAPIError as exc:
                 # Временный сбой: попробуем на следующей минуте, пока не вышли сутки.
-                log.warning("не удалось отправить итоги недели пользователю %s: %s", user.id, exc)
+                log.warning("не удалось отправить итоги недели пользователю %s: %s", user_id, exc)
                 await session.rollback()
                 continue
             except Exception:
-                log.exception("ошибка при подготовке итогов недели пользователя %s", user.id)
+                log.exception("ошибка при подготовке итогов недели пользователя %s", user_id)
             user.weekly_last_sent = sunday
             await session.commit()
     return sent

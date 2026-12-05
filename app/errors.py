@@ -27,6 +27,14 @@ class GoogleNotConnected(AssistantError):
         super().__init__(text)
 
 
+class GoogleAccessLost(GoogleNotConnected):
+    """Подключение было, но больше не работает: доступ отозван, истёк или токены не читаются.
+
+    К моменту ошибки токены уже удалены из сессии; тот, кто её поймал, решает, фиксировать ли
+    удаление. Фоновые задания фиксируют и один раз сообщают об этом человеку.
+    """
+
+
 class CalendarsNotConfigured(AssistantError):
     def __init__(self) -> None:
         super().__init__("Не выбраны рабочий и семейный календари. Выбрать: команда /calendars.")

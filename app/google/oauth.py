@@ -16,7 +16,12 @@ from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import GoogleAccount, OAuthState
-from app.errors import AssistantError, GoogleNotConfigured, GoogleNotConnected
+from app.errors import (
+    AssistantError,
+    GoogleAccessLost,
+    GoogleNotConfigured,
+    GoogleNotConnected,
+)
 from app.timeutils import utcnow
 
 log = logging.getLogger(__name__)
@@ -232,7 +237,7 @@ class GoogleOAuth:
         except InvalidToken:
             await session.delete(account)
             await session.flush()
-            raise GoogleNotConnected(
+            raise GoogleAccessLost(
                 "Сохранённые токены Google не удалось расшифровать (сменился ключ шифрования)."
             ) from None
 
@@ -249,7 +254,7 @@ class GoogleOAuth:
             # (у приложений в статусе Testing он живёт 7 дней).
             await session.delete(account)
             await session.flush()
-            raise GoogleNotConnected("Доступ к Google отозван или истёк.") from None
+            raise GoogleAccessLost("Доступ к Google отозван или истёк.") from None
         account.access_token = self._cipher.encrypt(payload["access_token"])
         account.access_expires_at = utcnow() + dt.timedelta(
             seconds=int(payload.get("expires_in", 3600))
